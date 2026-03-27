@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Bot, Plus, Clock, Zap, Hand, ArrowRightLeft,
   MoreVertical, Pause, Play, Trash2, Edit, MonitorCog, X, Settings2,
@@ -11,6 +11,7 @@ import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
+import { toast } from '@/lib/toast'
 import { useGatewayStore } from '@/stores/gateway'
 
 type AgentStatus = 'working' | 'idle' | 'waiting' | 'error' | 'paused'
@@ -300,9 +301,22 @@ function buildAgentInfos(
   })
 }
 
-function AgentCard({ agent, onSelect }: { agent: AgentInfo; onSelect: (a: AgentInfo) => void }) {
+const MAIN_SESSION_KEY = 'agent:main:main'
+
+function AgentCard({
+  agent,
+  onSelect,
+  menuOpenAgentId,
+  setMenuOpenAgentId,
+}: {
+  agent: AgentInfo
+  onSelect: (a: AgentInfo) => void
+  menuOpenAgentId: string | null
+  setMenuOpenAgentId: (id: string | null) => void
+}) {
   const sc = statusConfig[agent.status]
   const tc = triggerIcons[agent.triggerType]
+  const menuOpen = menuOpenAgentId === agent.id
 
   return (
     <Card
@@ -327,9 +341,63 @@ function AgentCard({ agent, onSelect }: { agent: AgentInfo; onSelect: (a: AgentI
               <p className="text-[11px] text-muted-foreground">{agent.role}</p>
             </div>
           </div>
-          <Button variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity" onClick={(e) => e.stopPropagation()}>
-            <MoreVertical className="w-3.5 h-3.5" />
-          </Button>
+          <div className="relative shrink-0" data-agent-card-menu>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
+              onClick={(e) => {
+                e.stopPropagation()
+                setMenuOpenAgentId(menuOpen ? null : agent.id)
+              }}
+            >
+              <MoreVertical className="w-3.5 h-3.5" />
+            </Button>
+            {menuOpen && (
+              <div
+                className="absolute right-0 top-full mt-1 z-20 min-w-[128px] rounded-md border bg-popover py-1 shadow-md text-sm"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="w-full text-left px-3 py-2 hover:bg-accent transition-colors"
+                  onClick={() => {
+                    onSelect(agent)
+                    setMenuOpenAgentId(null)
+                  }}
+                >
+                  查看详情
+                </button>
+                <button
+                  type="button"
+                  className="w-full text-left px-3 py-2 hover:bg-accent transition-colors"
+                  onClick={() => {
+                    void (async () => {
+                      try {
+                        await api.sessionReset(MAIN_SESSION_KEY)
+                        toast('会话已重置', 'success')
+                      } catch {
+                        toast('重置会话失败', 'error')
+                      }
+                      setMenuOpenAgentId(null)
+                    })()
+                  }}
+                >
+                  重置会话
+                </button>
+                <button
+                  type="button"
+                  className="w-full text-left px-3 py-2 hover:bg-accent transition-colors"
+                  onClick={() => {
+                    toast('暂停功能需要 Gateway 支持', 'info')
+                    setMenuOpenAgentId(null)
+                  }}
+                >
+                  暂停
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center gap-2 mb-3">
@@ -376,8 +444,6 @@ function AgentCard({ agent, onSelect }: { agent: AgentInfo; onSelect: (a: AgentI
     </Card>
   )
 }
-
-const MAIN_SESSION_KEY = 'agent:main:main'
 
 function modelRowFullId(providerGroup: string, m: ApiModelRow): string {
   const p = (m.provider ?? providerGroup).trim() || providerGroup
