@@ -1,3 +1,14 @@
+/**
+ * OpenClaw UI — Node 入口
+ *
+ * 职责：
+ * - 维护与 OpenClaw Gateway 的 WebSocket（GatewayClient），执行 JSON-RPC 请求
+ * - 暴露 HTTP `/api/*` 供浏览器 fetch（见 routes.ts）
+ * - 暴露浏览器 WebSocket `/ws`：推送连接状态、health、系统资源；并转发 `type: rpc` 的调用
+ *
+ * 环境变量：OPENCLAW_GATEWAY_URL、OPENCLAW_TOKEN、SERVER_PORT（详见 .env.example）
+ * 开发时由 Vite 将 /api、/ws 代理到本服务（vite.config.ts）
+ */
 import 'dotenv/config'
 import express from 'express'
 import cors from 'cors'
@@ -6,8 +17,23 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import { GatewayClient } from './gateway-client'
 import { createRouter } from './routes'
 import { getSystemResources } from './system-monitor'
+import { readPanelGatewayUrl } from './panel-settings'
+import { normalizeGatewayWsUrl } from './gateway-url'
 
-const GATEWAY_URL = process.env.OPENCLAW_GATEWAY_URL || 'ws://192.168.1.196:18789'
+/** 优先级：`.openclaw-panel/gateway-target.json` > 环境变量 OPENCLAW_GATEWAY_URL > 默认本机 */
+function resolveInitialGatewayUrl(): string {
+  const raw =
+    readPanelGatewayUrl() ||
+    process.env.OPENCLAW_GATEWAY_URL?.trim() ||
+    'ws://127.0.0.1:18789'
+  try {
+    return normalizeGatewayWsUrl(raw)
+  } catch {
+    return 'ws://127.0.0.1:18789'
+  }
+}
+
+const GATEWAY_URL = resolveInitialGatewayUrl()
 const GATEWAY_TOKEN = process.env.OPENCLAW_TOKEN || ''
 const PORT = parseInt(process.env.SERVER_PORT || '18791', 10)
 
@@ -34,7 +60,7 @@ gateway.on('scopes-granted', () => {
 })
 
 gateway.on('pairing-needed', () => {
-  console.log('[gateway] 请在 OpenClaw Control 面板 (http://192.168.1.196:18789) 中批准设备配对')
+  console.log('[gateway] 请在 OpenClaw Control / 网关管理界面中批准本设备的配对请求')
 })
 
 gateway.on('disconnected', ({ code }: { code: number }) => {
@@ -51,15 +77,15 @@ gateway.on('error', (err: Error) => {
   }
 })
 
-// ── Express ──
+// ── Express：仅挂载 API，不托管 Vite 构建产物（生产需 Nginx 等分流静态与 /api） ──
 const app = express()
 app.use(cors())
 app.use(express.json())
-app.use('/api', createRouter(gateway))
+app.use('/api', createRouter(gateway, { resolveInitialGatewayUrl }))
 
 const server = http.createServer(app)
 
-// ── WebSocket 服务 ──
+// ── 浏览器 WebSocket：与前端 src/lib/ws.ts 约定消息类型（init、connection-state、rpc-result 等） ──
 const wss = new WebSocketServer({ server, path: '/ws' })
 const subscribers = new Set<WebSocket>()
 
@@ -93,6 +119,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => { subscribers.delete(ws) })
 })
 
+/** 向所有已连接的浏览器推送（连接状态、health 更新、系统资源等） */
 function broadcast(msg: any) {
   const data = JSON.stringify(msg)
   for (const ws of subscribers) {

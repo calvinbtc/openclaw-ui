@@ -1,3 +1,9 @@
+/**
+ * 全局 Gateway 连接与快照状态（Zustand）。
+ *
+ * - init：订阅 wsClient 事件，并调用 refresh() 用 REST 补齐 agents/channels 等
+ * - 与「本地草稿」无关；Providers/Channels/AgentMatrix 等页的草稿见 src/lib/local-draft.ts
+ */
 import { create } from 'zustand'
 import { api } from '@/lib/api'
 import { wsClient } from '@/lib/ws'
@@ -97,6 +103,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
     get().refresh()
   },
 
+  /** 并行拉取 health、gateway 状态、agents、channels、本机资源；单路失败不阻断其余字段 */
   refresh: async () => {
     set({ loading: true, error: null })
     try {

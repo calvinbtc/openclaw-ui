@@ -1,3 +1,4 @@
+/** 前端入口：BrowserRouter + StrictMode；API 与 WS 均假定与页面同源（或经反向代理统一域名） */
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'

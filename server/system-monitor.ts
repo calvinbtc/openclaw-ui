@@ -1,3 +1,7 @@
+/**
+ * 运行 Node 后端的机器上的 CPU/内存/磁盘占用（供仪表盘展示）。
+ * 与 OpenClaw Gateway 所在主机可能不同；分布式部署时该数据仅代表面板后端所在节点。
+ */
 import os from 'os'
 import { execSync } from 'child_process'
 

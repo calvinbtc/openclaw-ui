@@ -1,9 +1,19 @@
+/**
+ * 与 OpenClaw Gateway 的 WebSocket 客户端（设备密钥 + 配对 + JSON-RPC）。
+ *
+ * - 协议与 OpenClaw CLI/Control 侧一致：req/res 帧、operator scopes、配对轮询等
+ * - `request(method, params)`：发往网关并等待对应 id 的响应（超时见 requestTimeout）
+ * - 连接后会更新 snapshot / healthCache；事件名供 server/index.ts 广播给浏览器
+ *
+ * 修改握手或鉴权时需谨慎，避免与网关版本不兼容。
+ */
 import WebSocket from 'ws'
 import { EventEmitter } from 'events'
 import crypto from 'crypto'
 import * as ed from '@noble/ed25519'
 import fs from 'fs'
 import path from 'path'
+import { normalizeGatewayWsUrl } from './gateway-url'
 
 ed.etc.sha512Async = async (msg: Uint8Array) =>
   new Uint8Array(await crypto.subtle.digest('SHA-512', msg))
@@ -36,6 +46,7 @@ const CLIENT_ID = 'cli'
 const CLIENT_MODE = 'cli'
 const SCOPES = ['operator.admin', 'operator.read', 'operator.write', 'operator.approvals', 'operator.pairing']
 
+/** 单例由 server/index.ts 创建；Express 路由通过依赖注入使用同一实例 */
 export class GatewayClient extends EventEmitter {
   private ws: WebSocket | null = null
   private opts: Required<GatewayClientOptions>
@@ -66,6 +77,38 @@ export class GatewayClient extends EventEmitter {
   get connected() { return this._connected }
   get hasScopes() { return this._hasScopes }
 
+  /** 当前正在使用的 Gateway WebSocket 地址（可能与启动时不同，若已在设置中切换） */
+  getGatewayUrl(): string {
+    return this.opts.url
+  }
+
+  /**
+   * 更新 Gateway 地址并立即重连。用于面板「保存并重连」；不写 openclaw.json，仅影响本面板 Node 进程。
+   */
+  reconnectToGatewayUrl(rawUrl: string): void {
+    if (this.closed) return
+    const url = normalizeGatewayWsUrl(rawUrl)
+    this.opts.url = url
+    this.pairingStatus = 'none'
+    this._hasScopes = false
+    this.stopPairingProbe()
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners()
+        this.ws.close()
+      } catch { /* ignore */ }
+      this.ws = null
+    }
+    this._connected = false
+    this.flushPending(new Error('gateway URL changed'))
+    this.useDeviceAuth = true
+    this.connect()
+  }
+
   async start() {
     this.closed = false
     await this.loadOrCreateDevice()
@@ -83,6 +126,7 @@ export class GatewayClient extends EventEmitter {
     this.flushPending(new Error('client stopped'))
   }
 
+  /** 向已连接的 Gateway 发送一条 JSON-RPC 并等待结果（未连接则抛错） */
   async request(method: string, params: any = {}): Promise<any> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN)
       throw new Error('gateway not connected')

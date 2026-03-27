@@ -1,10 +1,28 @@
+/**
+ * HTTP API 路由：把浏览器请求转为 Gateway JSON-RPC。
+ *
+ * 约定：
+ * - 多数接口返回 `{ ok: true, data }`；RPC 失败时为 `{ ok: false, error }` 且 HTTP 502
+ * - `gateway.hasScopes === true`：可调用完整 operator 方法（如 channels.status 带 probe）
+ * - 未授权/仅 snapshot 时：部分 GET 从 gateway.snapshot / healthCache 拼装只读数据，并带 `source: 'snapshot'`
+ *
+ * 新增网关能力时：优先在此增加路由，前端通过 src/lib/api.ts 封装调用。
+ */
 import { Router, type Request, type Response } from 'express'
 import type { GatewayClient } from './gateway-client'
 import { getSystemResources } from './system-monitor'
+import { wsUrlToHttpDisplay, normalizeGatewayWsUrl } from './gateway-url'
+import { writePanelGatewayUrl, clearPanelGatewayFile, panelGatewaySource } from './panel-settings'
 
-export function createRouter(gateway: GatewayClient): Router {
+export interface CreateRouterOptions {
+  /** 清除面板覆盖文件后，用于回退的 Gateway URL（env 或默认） */
+  resolveInitialGatewayUrl: () => string
+}
+
+export function createRouter(gateway: GatewayClient, opts: CreateRouterOptions): Router {
   const router = Router()
 
+  /** 执行单条 RPC，捕获异常为 { ok: false }，供 try/catch 边界统一处理 */
   async function tryRpc(method: string, params: any = {}): Promise<{ ok: true; data: any } | { ok: false; error: string }> {
     try {
       const data = await gateway.request(method, params)
@@ -14,6 +32,7 @@ export function createRouter(gateway: GatewayClient): Router {
     }
   }
 
+  /** 写回 Express 响应的 RPC 封装（成功 200 JSON / 失败 502 JSON） */
   async function rpc(req: Request, res: Response, method: string, params?: any) {
     const result = await tryRpc(method, params ?? req.body ?? {})
     if (result.ok) {
@@ -30,6 +49,55 @@ export function createRouter(gateway: GatewayClient): Router {
       connected: gateway.connected,
       hasScopes: gateway.hasScopes,
       pairingStatus: gateway.pairingStatus,
+    })
+  })
+
+  // ── 面板 → Gateway 连接地址（与 openclaw.json 无关；持久化在 .openclaw-panel/gateway-target.json） ──
+  router.get('/settings/panel-gateway', (_req, res) => {
+    const wsUrl = gateway.getGatewayUrl()
+    res.json({
+      ok: true,
+      data: {
+        wsUrl,
+        displayUrl: wsUrlToHttpDisplay(wsUrl),
+        source: panelGatewaySource(),
+      },
+    })
+  })
+
+  router.post('/settings/panel-gateway', (req, res) => {
+    const raw = req.body?.url
+    if (typeof raw !== 'string' || !raw.trim()) {
+      return res.status(400).json({ ok: false, error: 'body.url 必填（可为 http(s):// 或 ws(s)://）' })
+    }
+    try {
+      const wsUrl = normalizeGatewayWsUrl(raw)
+      writePanelGatewayUrl(wsUrl)
+      gateway.reconnectToGatewayUrl(wsUrl)
+      res.json({
+        ok: true,
+        data: {
+          wsUrl,
+          displayUrl: wsUrlToHttpDisplay(wsUrl),
+          source: 'panel' as const,
+        },
+      })
+    } catch (e: any) {
+      res.status(400).json({ ok: false, error: e?.message || '无效的 URL' })
+    }
+  })
+
+  router.delete('/settings/panel-gateway', (_req, res) => {
+    clearPanelGatewayFile()
+    const wsUrl = normalizeGatewayWsUrl(opts.resolveInitialGatewayUrl())
+    gateway.reconnectToGatewayUrl(wsUrl)
+    res.json({
+      ok: true,
+      data: {
+        wsUrl,
+        displayUrl: wsUrlToHttpDisplay(wsUrl),
+        source: panelGatewaySource(),
+      },
     })
   })
 

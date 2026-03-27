@@ -14,6 +14,7 @@ import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
+import { toast } from '@/lib/toast'
 import {
   ComposedChart,
   Bar,
@@ -114,6 +115,16 @@ function formatUsd(n: number): string {
 
 function formatUsdShort(n: number, digits = 3): string {
   return `$${n.toFixed(digits)}`
+}
+
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 export default function Usage() {
@@ -300,6 +311,25 @@ export default function Usage() {
   const maxAgentTokens = Math.max(...agentUsageData.map((a) => a.tokens), 1)
   const modelCostSum = modelUsageData.reduce((s, m) => s + m.cost, 0) || 1
 
+  const handleExport = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      summary: {
+        todayTokens,
+        todayCost,
+        weekTokens: weekTotals.tokens,
+        weekCost: weekTotals.cost,
+      },
+      daily,
+      sessions,
+      models: modelUsageData,
+      agents: agentUsageData,
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    downloadTextFile(`openclaw-usage-${stamp}.json`, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8')
+    toast('用量报表已导出', 'success')
+  }
+
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[320px] gap-3 text-muted-foreground">
@@ -333,7 +363,7 @@ export default function Usage() {
           <h1 className="text-2xl font-bold">用量统计</h1>
           <p className="text-sm text-muted-foreground mt-1">Token 消耗追踪与成本分析</p>
         </div>
-        <Button variant="outline" size="sm">
+        <Button variant="outline" size="sm" onClick={handleExport}>
           <Download className="w-4 h-4 mr-2" /> 导出报表
         </Button>
       </div>

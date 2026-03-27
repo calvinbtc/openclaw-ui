@@ -1,3 +1,7 @@
+/**
+ * 根路由：所有业务页挂在 Layout 下，路径与侧栏 src/components/Layout.tsx 保持一致。
+ * 首次挂载时拉取 GatewayStore.init()，建立 WebSocket 并触发 REST 刷新。
+ */
 import { useEffect } from 'react'
 import { Routes, Route } from 'react-router-dom'
 import Layout from '@/components/Layout'

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import {
   Shield, Palette, CheckCircle2, XCircle, AlertTriangle, RefreshCw, Stethoscope, ArrowUpRight,
-  Moon, Sun, Monitor, Globe, Key, FolderOpen, Server, Loader2, AlertCircle,
+  Moon, Sun, Monitor, Globe, Key, FolderOpen, Server, Loader2, AlertCircle, Download,
 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -10,6 +10,8 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { useGatewayStore } from '@/stores/gateway'
+import { useThemeStore } from '@/stores/theme'
+import { toast } from '@/lib/toast'
 
 const REDACTED = '__OPENCLAW_REDACTED__'
 
@@ -38,10 +40,8 @@ interface HealthApiPayload {
   pairingStatus?: string
 }
 
-function resolveGatewayUrl(parsed: SettingsParsedConfig | null | undefined): string {
-  const fromEnv = import.meta.env.VITE_OPENCLAW_GATEWAY_URL ?? import.meta.env.OPENCLAW_GATEWAY_URL
-  if (fromEnv) return fromEnv.replace(/\/$/, '')
-
+/** 远端 Gateway 在 openclaw.json 中的 HTTP 访问地址（推断用，与「本面板连哪台 Gateway」无关） */
+function inferGatewayHttpFromConfig(parsed: SettingsParsedConfig | null | undefined): string {
   const port = parsed?.gateway?.port ?? 18789
   if (typeof window === 'undefined') return `http://127.0.0.1:${port}`
   const { protocol, hostname } = window.location
@@ -62,6 +62,7 @@ function InputField({
   desc,
   icon: Icon,
   readOnly,
+  onChange,
 }: {
   label: string
   value: string
@@ -69,7 +70,9 @@ function InputField({
   desc?: string
   icon?: React.ElementType
   readOnly?: boolean
+  onChange?: (value: string) => void
 }) {
+  const locked = readOnly ?? !onChange
   return (
     <div className="space-y-1.5">
       <label className="text-sm font-medium flex items-center gap-1.5">
@@ -79,10 +82,12 @@ function InputField({
       <input
         type={type}
         value={value}
-        readOnly={readOnly}
+        readOnly={locked}
+        onChange={onChange ? (e) => onChange(e.target.value) : undefined}
         className={cn(
           'w-full h-9 px-3 rounded-md border bg-background text-sm outline-none focus:ring-2 focus:ring-primary/50',
-          readOnly && 'cursor-default opacity-90',
+          locked && 'cursor-default opacity-90',
+          !locked && 'cursor-text',
         )}
       />
       {desc && <p className="text-[11px] text-muted-foreground">{desc}</p>}
@@ -154,6 +159,16 @@ function pairingLabel(status: string): string {
   return '无'
 }
 
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
 export default function SettingsPage() {
   const connected = useGatewayStore((s) => s.connected)
   const hasScopes = useGatewayStore((s) => s.hasScopes)
@@ -168,6 +183,19 @@ export default function SettingsPage() {
   const [healthPayload, setHealthPayload] = useState<HealthApiPayload | null>(null)
   const [rechecking, setRechecking] = useState(false)
   const [upgradeLoading, setUpgradeLoading] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [language, setLanguage] = useState(() => {
+    if (typeof window === 'undefined') return 'zh-CN'
+    return window.localStorage.getItem('openclaw-ui-language') || 'zh-CN'
+  })
+  const [panelGw, setPanelGw] = useState<{
+    wsUrl: string
+    displayUrl: string
+    source: 'panel' | 'env' | 'default'
+  } | null>(null)
+  const [draftPanelUrl, setDraftPanelUrl] = useState('')
+  const [savingPanelGw, setSavingPanelGw] = useState(false)
+  const { themeMode, setTheme } = useThemeStore()
 
   const fetchSettings = useCallback(async () => {
     setLoading(true)
@@ -176,6 +204,15 @@ export default function SettingsPage() {
       const [c, h] = await Promise.all([api.config() as Promise<ConfigApiPayload>, api.health() as Promise<HealthApiPayload>])
       setConfigPayload(c)
       setHealthPayload(h)
+      try {
+        const pg = await api.panelGatewayGet()
+        if (pg.ok && pg.data) {
+          setPanelGw(pg.data)
+          setDraftPanelUrl(pg.data.displayUrl)
+        }
+      } catch {
+        setPanelGw(null)
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败')
       setConfigPayload(null)
@@ -191,7 +228,8 @@ export default function SettingsPage() {
 
   const parsed = configPayload?.data?.parsed
   const configPath = configPayload?.data?.path ?? '—'
-  const gatewayUrl = resolveGatewayUrl(parsed)
+  const inferredGatewayHttp = inferGatewayHttpFromConfig(parsed)
+  const diagnosticGatewayUrl = panelGw?.displayUrl ?? panelGw?.wsUrl ?? inferredGatewayHttp
   const gatewayPort = parsed?.gateway?.port != null ? String(parsed.gateway.port) : '—'
   const gatewayBind = parsed?.gateway?.bind ?? '—'
   const authMode = parsed?.gateway?.auth?.mode ?? '—'
@@ -216,6 +254,15 @@ export default function SettingsPage() {
     try {
       const h = await api.health() as HealthApiPayload
       setHealthPayload(h)
+      try {
+        const pg = await api.panelGatewayGet()
+        if (pg.ok && pg.data) {
+          setPanelGw(pg.data)
+          setDraftPanelUrl(pg.data.displayUrl)
+        }
+      } catch {
+        /* 旧版后端无此接口 */
+      }
       await refreshGateway()
     } catch (e) {
       setError(e instanceof Error ? e.message : '检测失败')
@@ -224,13 +271,105 @@ export default function SettingsPage() {
     }
   }
 
+  const handleSavePanelGateway = async () => {
+    setSavingPanelGw(true)
+    try {
+      const res = (await api.panelGatewaySet(draftPanelUrl.trim())) as {
+        ok?: boolean
+        data?: { wsUrl: string; displayUrl: string; source: string }
+        error?: string
+      }
+      if (!res.ok) throw new Error(res.error || '保存失败')
+      if (res.data) {
+        setPanelGw({
+          wsUrl: res.data.wsUrl,
+          displayUrl: res.data.displayUrl,
+          source: res.data.source as 'panel' | 'env' | 'default',
+        })
+        setDraftPanelUrl(res.data.displayUrl)
+      }
+      toast('已保存并重连 Gateway', 'success')
+      await refreshGateway()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '保存失败', 'error')
+    } finally {
+      setSavingPanelGw(false)
+    }
+  }
+
+  const handleClearPanelGateway = async () => {
+    if (!window.confirm('将删除面板本地保存的地址，并按环境变量 OPENCLAW_GATEWAY_URL（或内置默认）重新连接，是否继续？')) return
+    setSavingPanelGw(true)
+    try {
+      const res = (await api.panelGatewayClear()) as {
+        ok?: boolean
+        data?: { wsUrl: string; displayUrl: string; source: string }
+        error?: string
+      }
+      if (!res.ok) throw new Error(res.error || '恢复失败')
+      if (res.data) {
+        setPanelGw({
+          wsUrl: res.data.wsUrl,
+          displayUrl: res.data.displayUrl,
+          source: res.data.source as 'panel' | 'env' | 'default',
+        })
+        setDraftPanelUrl(res.data.displayUrl)
+      }
+      toast('已恢复为环境变量/默认地址', 'success')
+      await refreshGateway()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '恢复失败', 'error')
+    } finally {
+      setSavingPanelGw(false)
+    }
+  }
+
   const handleUpgrade = async () => {
     setUpgradeLoading(true)
     try {
       await api.updateRun()
+      toast('已触发升级任务', 'success')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '触发升级失败', 'error')
     } finally {
       setUpgradeLoading(false)
     }
+  }
+
+  const handleExportReport = async () => {
+    setExporting(true)
+    try {
+      const snapshot = await api.snapshot()
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        gatewayUrl: diagnosticGatewayUrl,
+        panelGatewayWs: panelGw?.wsUrl,
+        panelGatewaySource: panelGw?.source,
+        configPath,
+        health: {
+          connected: healthConnected,
+          hasScopes: healthHasScopes,
+          pairingStatus: healthPairing,
+        },
+        config: parsed ?? null,
+        gatewaySnapshot: (snapshot as { data?: unknown }).data ?? null,
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      downloadTextFile(`openclaw-diagnostic-${stamp}.json`, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8')
+      toast('诊断报告已导出', 'success')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '导出诊断报告失败', 'error')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const handleLanguageChange = (next: string) => {
+    setLanguage(next)
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('openclaw-ui-language', next)
+    }
+    toast(next === 'zh-CN' ? '已切换为简体中文' : '已切换为 English', 'success')
   }
 
   const connectionChecks: {
@@ -297,17 +436,63 @@ export default function SettingsPage() {
           <TabsContent value="connection" className="space-y-4">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">Gateway 连接</CardTitle>
-                <CardDescription>当前 OpenClaw Gateway 连接参数（只读，来自服务端配置）</CardDescription>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle className="text-base">本面板连接的 Gateway</CardTitle>
+                  {panelGw && (
+                    <Badge variant="secondary" className="text-[10px] font-normal">
+                      {panelGw.source === 'panel'
+                        ? '已写入 .openclaw-panel'
+                        : panelGw.source === 'env'
+                          ? '来自 OPENCLAW_GATEWAY_URL'
+                          : '内置默认'}
+                    </Badge>
+                  )}
+                </div>
+                <CardDescription>
+                  决定<strong>运行本面板 Node 服务</strong>连接哪一台 Gateway（本地 / 局域网 IP / 域名均可）。保存后写入项目目录下{' '}
+                  <code className="text-xs bg-muted px-1 rounded">.openclaw-panel/gateway-target.json</code> 并自动重连；与远端{' '}
+                  <code className="text-xs bg-muted px-1">openclaw.json</code> 不是同一文件。
+                </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                <InputField label="Gateway URL" value={gatewayUrl} icon={Globe} desc="环境变量 VITE_OPENCLAW_GATEWAY_URL / OPENCLAW_GATEWAY_URL 优先，否则根据当前主机与端口推断" readOnly />
-                <InputField label="配置文件路径" value={configPath} icon={FolderOpen} desc="openclaw.json 路径（data.path）" readOnly />
-                <InputField label="Gateway 端口" value={gatewayPort} icon={Server} desc={`绑定策略：${gatewayBind}`} readOnly />
-                <Button size="sm" type="button" variant="secondary" disabled className="pointer-events-none opacity-70">
-                  保存连接配置
-                </Button>
-                <p className="text-[11px] text-muted-foreground -mt-2">请在服务器上编辑配置文件或使用 OpenClaw CLI 修改 Gateway 设置</p>
+                <InputField
+                  label="Gateway URL"
+                  value={draftPanelUrl}
+                  onChange={setDraftPanelUrl}
+                  icon={Globe}
+                  desc="支持 http://、https:// 或 ws://、wss://。示例：http://192.168.1.196:18789"
+                />
+                {panelGw && (
+                  <p className="text-[11px] text-muted-foreground font-mono break-all">实际 WebSocket：{panelGw.wsUrl}</p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    type="button"
+                    disabled={savingPanelGw || !draftPanelUrl.trim()}
+                    onClick={() => void handleSavePanelGateway()}
+                  >
+                    {savingPanelGw ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
+                    保存并重连
+                  </Button>
+                  {panelGw?.source === 'panel' && (
+                    <Button size="sm" type="button" variant="outline" disabled={savingPanelGw} onClick={() => void handleClearPanelGateway()}>
+                      改用环境变量/默认
+                    </Button>
+                  )}
+                </div>
+                <div className="border-t pt-4 space-y-3">
+                  <p className="text-xs font-medium text-muted-foreground">远端 Gateway 配置快照（只读，来自 config.get）</p>
+                  <InputField label="配置文件路径" value={configPath} icon={FolderOpen} desc="openclaw.json 路径（data.path）" readOnly />
+                  <InputField label="Gateway 端口" value={gatewayPort} icon={Server} desc={`绑定策略：${gatewayBind}`} readOnly />
+                  <InputField
+                    label="从当前页推断的 HTTP 地址（仅供参考）"
+                    value={inferredGatewayHttp}
+                    icon={Server}
+                    desc="若网关跑在另一台机器，此值可能不等于实际上游；请以顶部「本面板连接」为准"
+                    readOnly
+                  />
+                </div>
               </CardContent>
             </Card>
 
@@ -421,9 +606,13 @@ export default function SettingsPage() {
                     <button
                       key={theme.value}
                       type="button"
+                      onClick={() => {
+                        setTheme(theme.value as 'light' | 'dark' | 'system')
+                        toast(`已切换为${theme.label}主题`, 'success')
+                      }}
                       className={cn(
                         'flex flex-col items-center gap-2 p-4 rounded-lg border transition-all hover:bg-accent',
-                        theme.value === 'light' && 'border-primary bg-primary/5',
+                        themeMode === theme.value && 'border-primary bg-primary/5',
                       )}
                     >
                       <theme.icon className="w-6 h-6" />
@@ -438,7 +627,11 @@ export default function SettingsPage() {
                 <CardTitle className="text-base">语言</CardTitle>
               </CardHeader>
               <CardContent>
-                <select className="h-9 px-3 rounded-md border bg-background text-sm outline-none w-full max-w-xs">
+                <select
+                  className="h-9 px-3 rounded-md border bg-background text-sm outline-none w-full max-w-xs"
+                  value={language}
+                  onChange={(e) => handleLanguageChange(e.target.value)}
+                >
                   <option value="zh-CN">简体中文</option>
                   <option value="en">English</option>
                 </select>
@@ -490,10 +683,16 @@ export default function SettingsPage() {
                 <CardDescription>基于当前连接与配置的快照</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                <Button variant="outline" type="button" disabled={rechecking} onClick={() => void handleRecheck()}>
-                  <Stethoscope className="w-4 h-4 mr-2" />
-                  重新检测
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="outline" type="button" disabled={rechecking} onClick={() => void handleRecheck()}>
+                    <Stethoscope className="w-4 h-4 mr-2" />
+                    重新检测
+                  </Button>
+                  <Button variant="outline" type="button" disabled={exporting} onClick={() => void handleExportReport()}>
+                    <Download className={cn('w-4 h-4 mr-2', exporting && 'animate-pulse')} />
+                    {exporting ? '导出中…' : '导出诊断报告'}
+                  </Button>
+                </div>
                 <div className="p-4 rounded-lg bg-muted/50 font-mono text-xs space-y-1">
                   <p className={healthConnected ? 'text-emerald-500' : 'text-rose-500'}>
                     {healthConnected ? '✓' : '✗'} Gateway 连接（{healthConnected ? '已连接' : '未连接'}）
@@ -506,7 +705,7 @@ export default function SettingsPage() {
                     {configPath !== '—' ? '✓' : '⚠'} 配置文件：{configPath}
                   </p>
                   <p className="text-emerald-500">✓ 已加载代理配置：{agents.length} 个</p>
-                  <p className="text-muted-foreground">Gateway URL：{gatewayUrl}</p>
+                  <p className="text-muted-foreground">面板连接 Gateway：{diagnosticGatewayUrl}</p>
                 </div>
               </CardContent>
             </Card>

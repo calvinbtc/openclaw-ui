@@ -12,6 +12,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Progress } from '@/components/ui/progress'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
+import { toast } from '@/lib/toast'
 
 type SkillStatus = 'active' | 'disabled' | 'error' | 'updating'
 type SkillSource = 'bundled' | 'managed' | 'workspace' | 'extra'
@@ -268,6 +269,19 @@ const sourceConfig: Record<SkillSource, { label: string; color: string }> = {
   extra: { label: '扩展目录', color: 'bg-emerald-500/10 text-emerald-600' },
 }
 
+async function copyText(text: string, successMessage: string) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      toast(successMessage, 'success')
+      return
+    }
+  } catch {
+    // ignore and fall back to info toast
+  }
+  toast(text, 'info', 5000)
+}
+
 function SkillCard({ skill, onSelect }: { skill: Skill; onSelect: (s: Skill) => void }) {
   const sc = statusConfig[skill.status]
   const src = sourceConfig[skill.source]
@@ -320,7 +334,15 @@ function SkillCard({ skill, onSelect }: { skill: Skill; onSelect: (s: Skill) => 
   )
 }
 
-function MarketplaceCard({ skill }: { skill: MarketplaceSkill }) {
+function MarketplaceCard({
+  skill,
+  installing,
+  onInstall,
+}: {
+  skill: MarketplaceSkill
+  installing: boolean
+  onInstall: (skill: MarketplaceSkill) => void
+}) {
   return (
     <Card className="hover:shadow-md transition-all">
       <CardContent className="p-4">
@@ -349,8 +371,14 @@ function MarketplaceCard({ skill }: { skill: MarketplaceSkill }) {
             <span className="flex items-center gap-1"><Download className="w-3 h-3" />{skill.downloads}</span>
             <span>{skill.author}</span>
           </div>
-          <Button size="sm" className="h-7 text-xs">
-            <Download className="w-3 h-3 mr-1" /> 安装
+          <Button
+            size="sm"
+            className="h-7 text-xs"
+            disabled={skill.installed || installing}
+            onClick={() => onInstall(skill)}
+          >
+            <Download className={cn('w-3 h-3 mr-1', installing && 'animate-pulse')} />
+            {skill.installed ? '已安装' : installing ? '安装中' : '安装'}
           </Button>
         </div>
       </CardContent>
@@ -358,10 +386,34 @@ function MarketplaceCard({ skill }: { skill: MarketplaceSkill }) {
   )
 }
 
-function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => void }) {
+function SkillDetailPanel({
+  skill,
+  onClose,
+  onToggleEnabled,
+  onCheckUpdate,
+  onUninstall,
+  onSaveKey,
+  onSaveAgents,
+}: {
+  skill: Skill
+  onClose: () => void
+  onToggleEnabled: (skill: Skill, enabled: boolean) => void
+  onCheckUpdate: (skill: Skill) => void
+  onUninstall: (skill: Skill) => void
+  onSaveKey: (skill: Skill, apiKeyValue: string) => void
+  onSaveAgents: (skill: Skill, agents: string[]) => void
+}) {
   const sc = statusConfig[skill.status]
   const src = sourceConfig[skill.source]
   const [enabled, setEnabled] = useState(skill.status === 'active')
+  const [apiKeyValue, setApiKeyValue] = useState(skill.apiKeyConfigured ? '••••••••••••••••' : '')
+  const [boundAgents, setBoundAgents] = useState<string[]>(skill.enabledAgents)
+
+  useEffect(() => {
+    setEnabled(skill.status === 'active')
+    setApiKeyValue(skill.apiKeyConfigured ? '••••••••••••••••' : '')
+    setBoundAgents(skill.enabledAgents)
+  }, [skill])
 
   return (
     <div className="fixed inset-y-0 right-0 w-full max-w-lg bg-card border-l shadow-xl z-50 flex flex-col">
@@ -399,7 +451,11 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
                 <p className="text-[11px] text-muted-foreground mt-0.5">启用后 Agent 可以调用此 Skill</p>
               </div>
               <button
-                onClick={() => setEnabled(!enabled)}
+                onClick={() => {
+                  const next = !enabled
+                  setEnabled(next)
+                  onToggleEnabled(skill, next)
+                }}
                 className={cn(
                   'w-12 h-[26px] rounded-full flex items-center transition-colors shrink-0',
                   enabled ? 'bg-emerald-500 justify-end' : 'bg-muted justify-start',
@@ -436,7 +492,14 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
               <p className="text-[11px] text-muted-foreground mb-1">安装位置</p>
               <div className="flex items-center gap-2">
                 <code className="text-xs font-mono bg-background px-2 py-1 rounded flex-1">{skill.location}</code>
-                <Button variant="ghost" size="icon" className="h-7 w-7"><FolderOpen className="w-3.5 h-3.5" /></Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7"
+                  onClick={() => void copyText(skill.location, '路径已复制')}
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                </Button>
               </div>
             </div>
 
@@ -450,9 +513,13 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
             </div>
 
             <div className="flex gap-2 pt-2">
-              <Button variant="outline" size="sm" className="text-xs"><RefreshCw className="w-3 h-3 mr-1.5" /> 检查更新</Button>
+              <Button variant="outline" size="sm" className="text-xs" onClick={() => onCheckUpdate(skill)}>
+                <RefreshCw className="w-3 h-3 mr-1.5" /> 检查更新
+              </Button>
               {skill.source !== 'bundled' && (
-                <Button variant="outline" size="sm" className="text-xs text-destructive"><Trash2 className="w-3 h-3 mr-1.5" /> 卸载</Button>
+                <Button variant="outline" size="sm" className="text-xs text-destructive" onClick={() => onUninstall(skill)}>
+                  <Trash2 className="w-3 h-3 mr-1.5" /> 卸载
+                </Button>
               )}
             </div>
           </TabsContent>
@@ -480,12 +547,15 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
                     <label className="text-xs text-muted-foreground">API Key</label>
                     <input
                       type="password"
-                      defaultValue={skill.apiKeyConfigured ? '••••••••••••••••' : ''}
+                      value={apiKeyValue}
                       placeholder="输入 API Key"
+                      onChange={(e) => setApiKeyValue(e.target.value)}
                       className="w-full h-9 px-3 rounded-md border bg-background text-sm outline-none focus:ring-2 focus:ring-primary/50 mt-1"
                     />
                   </div>
-                  <Button size="sm" className="text-xs"><Save className="w-3 h-3 mr-1.5" /> 保存 Key</Button>
+                  <Button size="sm" className="text-xs" onClick={() => onSaveKey(skill, apiKeyValue)}>
+                    <Save className="w-3 h-3 mr-1.5" /> 保存 Key
+                  </Button>
                 </div>
               </div>
             )}
@@ -522,7 +592,7 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
 
             <div className="space-y-2">
               {['龙虾主管', '代码工程师', '代码审查员', '测试专员', '文档撰写员', '调研分析师', '运维助手'].map((agent) => {
-                const bound = skill.enabledAgents.includes(agent)
+                const bound = boundAgents.includes(agent)
                 return (
                   <div key={agent} className="flex items-center justify-between p-3 rounded-lg border">
                     <div className="flex items-center gap-2">
@@ -534,10 +604,15 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
                       </div>
                       <span className="text-sm font-medium">{agent}</span>
                     </div>
-                    <button className={cn(
-                      'w-10 h-[22px] rounded-full flex items-center transition-colors shrink-0',
-                      bound ? 'bg-primary justify-end' : 'bg-muted justify-start',
-                    )}>
+                    <button
+                      onClick={() => setBoundAgents((prev) => (
+                        prev.includes(agent) ? prev.filter((item) => item !== agent) : [...prev, agent]
+                      ))}
+                      className={cn(
+                        'w-10 h-[22px] rounded-full flex items-center transition-colors shrink-0',
+                        bound ? 'bg-primary justify-end' : 'bg-muted justify-start',
+                      )}
+                    >
                       <div className="w-[18px] h-[18px] rounded-full bg-white shadow mx-0.5" />
                     </button>
                   </div>
@@ -583,6 +658,9 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
                 )}
               </div>
             </div>
+            <Button size="sm" className="w-full text-xs" onClick={() => onSaveAgents(skill, boundAgents)}>
+              <Save className="w-3 h-3 mr-1.5" /> 保存代理权限
+            </Button>
           </TabsContent>
         </Tabs>
       </div>
@@ -591,12 +669,16 @@ function SkillDetailPanel({ skill, onClose }: { skill: Skill; onClose: () => voi
 }
 
 export default function Skills() {
+  const [skills, setSkills] = useState<Skill[]>(mockSkills)
+  const [marketplace, setMarketplace] = useState<MarketplaceSkill[]>(mockMarketplace)
   const [selected, setSelected] = useState<Skill | null>(null)
   const [filter, setFilter] = useState<'all' | 'active' | 'disabled' | 'error'>('all')
   const [searchTerm, setSearchTerm] = useState('')
+  const [marketSearchTerm, setMarketSearchTerm] = useState('')
   const [tab, setTab] = useState('installed')
   const [gatewaySkills, setGatewaySkills] = useState<any>(null)
   const [loading, setLoading] = useState(true)
+  const [installingSkill, setInstallingSkill] = useState<string | null>(null)
 
   useEffect(() => {
     api.skillsStatus().then((res) => {
@@ -604,13 +686,128 @@ export default function Skills() {
     }).catch(() => {}).finally(() => setLoading(false))
   }, [])
 
-  const filtered = mockSkills.filter((s) => {
+  const updateSkill = (skillId: string, updater: (skill: Skill) => Skill) => {
+    setSkills((prev) => prev.map((item) => (item.id === skillId ? updater(item) : item)))
+    setSelected((prev) => (prev && prev.id === skillId ? updater(prev) : prev))
+  }
+
+  const filtered = skills.filter((s) => {
     if (filter !== 'all' && s.status !== filter) return false
     if (searchTerm && !s.displayName.toLowerCase().includes(searchTerm.toLowerCase()) && !s.name.toLowerCase().includes(searchTerm.toLowerCase())) return false
     return true
   })
 
-  const categories = [...new Set(mockSkills.map((s) => s.category))]
+  const filteredMarketplace = marketplace.filter((s) => {
+    if (!marketSearchTerm) return true
+    const q = marketSearchTerm.toLowerCase()
+    return (
+      s.displayName.toLowerCase().includes(q) ||
+      s.name.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q)
+    )
+  })
+
+  const categories = [...new Set(skills.map((s) => s.category))]
+
+  const handleInstallSkill = async (skill: MarketplaceSkill) => {
+    setInstallingSkill(skill.name)
+    try {
+      const res = await api.skillsInstall({ name: skill.name })
+      if ((res as { ok?: boolean; error?: string }).ok === false) {
+        throw new Error((res as { error?: string }).error || '安装失败')
+      }
+      setMarketplace((prev) => prev.map((item) => (
+        item.id === skill.id ? { ...item, installed: true } : item
+      )))
+      setSkills((prev) => {
+        if (prev.some((item) => item.name === skill.name)) return prev
+        return [
+          ...prev,
+          {
+            id: `managed-${skill.name}`,
+            name: skill.name,
+            displayName: skill.displayName,
+            description: skill.description,
+            version: skill.version,
+            author: skill.author,
+            status: 'active',
+            source: 'managed',
+            location: `~/.openclaw/skills/${skill.name}`,
+            category: skill.category,
+            icon: skill.icon,
+            requiresApiKey: false,
+            apiKeyConfigured: true,
+            enabledAgents: [],
+            usageCount24h: 0,
+            tags: skill.tags,
+          },
+        ]
+      })
+      toast(`已安装 ${skill.displayName}`, 'success')
+      setTab('installed')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '安装失败', 'error')
+    } finally {
+      setInstallingSkill(null)
+    }
+  }
+
+  const handleToggleEnabled = (skill: Skill, enabled: boolean) => {
+    updateSkill(skill.id, (current) => ({
+      ...current,
+      status: enabled ? 'active' : 'disabled',
+    }))
+    toast(enabled ? `已启用 ${skill.displayName}` : `已禁用 ${skill.displayName}`, 'success')
+  }
+
+  const handleCheckUpdate = async (skill: Skill) => {
+    const previousStatus = skill.status
+    updateSkill(skill.id, (current) => ({ ...current, status: 'updating' }))
+    try {
+      const res = await api.skillsUpdate({ name: skill.name })
+      if ((res as { ok?: boolean; error?: string }).ok === false) {
+        throw new Error((res as { error?: string }).error || '更新失败')
+      }
+      updateSkill(skill.id, (current) => ({
+        ...current,
+        status: previousStatus === 'disabled' ? 'disabled' : 'active',
+      }))
+      toast(`${skill.displayName} 已检查更新`, 'success')
+    } catch (e) {
+      updateSkill(skill.id, (current) => ({ ...current, status: 'error' }))
+      toast(e instanceof Error ? e.message : '更新失败', 'error')
+    }
+  }
+
+  const handleUninstall = (skill: Skill) => {
+    if (skill.source === 'bundled') {
+      toast('内置 Skill 不可卸载', 'info')
+      return
+    }
+    setSkills((prev) => prev.filter((item) => item.id !== skill.id))
+    setMarketplace((prev) => prev.map((item) => (
+      item.name === skill.name ? { ...item, installed: false } : item
+    )))
+    setSelected((prev) => (prev?.id === skill.id ? null : prev))
+    toast(`已卸载 ${skill.displayName}`, 'success')
+  }
+
+  const handleSaveKey = (skill: Skill, apiKeyValue: string) => {
+    const configured = apiKeyValue.trim().length > 0
+    updateSkill(skill.id, (current) => ({
+      ...current,
+      apiKeyConfigured: configured,
+    }))
+    toast(configured ? `${skill.displayName} 的 Key 已保存` : '请输入有效的 Key', configured ? 'success' : 'error')
+  }
+
+  const handleSaveAgents = (skill: Skill, agents: string[]) => {
+    updateSkill(skill.id, (current) => ({
+      ...current,
+      enabledAgents: agents,
+    }))
+    toast(`已保存 ${skill.displayName} 的代理权限`, 'success')
+  }
 
   return (
     <div className="space-y-6">
@@ -620,10 +817,13 @@ export default function Skills() {
           <p className="text-sm text-muted-foreground mt-1">管理、配置和安装 OpenClaw Skills 扩展能力</p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm">
+          <Button variant="outline" size="sm" onClick={() => void copyText('~/.openclaw/skills', 'Skills 目录路径已复制')}>
             <FolderOpen className="w-4 h-4 mr-2" /> 打开 Skills 目录
           </Button>
-          <Button size="sm">
+          <Button size="sm" onClick={() => {
+            setTab('marketplace')
+            toast('已切换到 Skill 市场', 'info')
+          }}>
             <Plus className="w-4 h-4 mr-2" /> 安装 Skill
           </Button>
         </div>
@@ -637,7 +837,7 @@ export default function Skills() {
               <Puzzle className="w-5 h-5 text-primary" />
             </div>
             <div>
-              <p className="text-2xl font-bold">{mockSkills.length}</p>
+              <p className="text-2xl font-bold">{skills.length}</p>
               <p className="text-xs text-muted-foreground">已安装</p>
             </div>
           </CardContent>
@@ -648,7 +848,7 @@ export default function Skills() {
               <CheckCircle2 className="w-5 h-5 text-emerald-500" />
             </div>
             <div>
-              <p className="text-2xl font-bold">{mockSkills.filter((s) => s.status === 'active').length}</p>
+              <p className="text-2xl font-bold">{skills.filter((s) => s.status === 'active').length}</p>
               <p className="text-xs text-muted-foreground">运行中</p>
             </div>
           </CardContent>
@@ -659,7 +859,7 @@ export default function Skills() {
               <AlertCircle className="w-5 h-5 text-rose-500" />
             </div>
             <div>
-              <p className="text-2xl font-bold">{mockSkills.filter((s) => s.status === 'error').length}</p>
+              <p className="text-2xl font-bold">{skills.filter((s) => s.status === 'error').length}</p>
               <p className="text-xs text-muted-foreground">异常</p>
             </div>
           </CardContent>
@@ -670,7 +870,7 @@ export default function Skills() {
               <Zap className="w-5 h-5 text-violet-500" />
             </div>
             <div>
-              <p className="text-2xl font-bold">{mockSkills.reduce((s, sk) => s + sk.usageCount24h, 0)}</p>
+              <p className="text-2xl font-bold">{skills.reduce((s, sk) => s + sk.usageCount24h, 0)}</p>
               <p className="text-xs text-muted-foreground">24h 总调用</p>
             </div>
           </CardContent>
@@ -698,7 +898,7 @@ export default function Skills() {
 
       <Tabs value={tab} onValueChange={setTab} className="space-y-4">
         <TabsList>
-          <TabsTrigger value="installed">已安装 ({mockSkills.length})</TabsTrigger>
+          <TabsTrigger value="installed">已安装 ({skills.length})</TabsTrigger>
           <TabsTrigger value="marketplace">Skill 市场</TabsTrigger>
         </TabsList>
 
@@ -724,7 +924,7 @@ export default function Skills() {
               >
                 {s === 'all' ? '全部' : statusConfig[s].label}
                 <span className="ml-1.5 text-xs opacity-70">
-                  {s === 'all' ? mockSkills.length : mockSkills.filter((sk) => sk.status === s).length}
+                  {s === 'all' ? skills.length : skills.filter((sk) => sk.status === s).length}
                 </span>
               </Button>
             ))}
@@ -765,6 +965,8 @@ export default function Skills() {
               type="text"
               placeholder="搜索 Skill 市场…"
               className="flex-1 bg-transparent text-sm outline-none"
+              value={marketSearchTerm}
+              onChange={(e) => setMarketSearchTerm(e.target.value)}
             />
           </div>
 
@@ -777,8 +979,13 @@ export default function Skills() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {mockMarketplace.map((s) => (
-              <MarketplaceCard key={s.id} skill={s} />
+            {filteredMarketplace.map((s) => (
+              <MarketplaceCard
+                key={s.id}
+                skill={s}
+                installing={installingSkill === s.name}
+                onInstall={handleInstallSkill}
+              />
             ))}
           </div>
         </TabsContent>
@@ -788,7 +995,15 @@ export default function Skills() {
       {selected && (
         <>
           <div className="fixed inset-0 bg-black/30 z-40" onClick={() => setSelected(null)} />
-          <SkillDetailPanel skill={selected} onClose={() => setSelected(null)} />
+          <SkillDetailPanel
+            skill={selected}
+            onClose={() => setSelected(null)}
+            onToggleEnabled={handleToggleEnabled}
+            onCheckUpdate={handleCheckUpdate}
+            onUninstall={handleUninstall}
+            onSaveKey={handleSaveKey}
+            onSaveAgents={handleSaveAgents}
+          />
         </>
       )}
     </div>

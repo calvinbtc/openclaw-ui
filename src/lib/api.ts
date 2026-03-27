@@ -1,3 +1,9 @@
+/**
+ * 浏览器侧 HTTP 客户端：所有请求发往同源 `/api`（开发时由 Vite 代理到 SERVER_PORT）。
+ *
+ * - 与 server/routes.ts 路径一一对应；新增 REST 接口时在此增加方法并更新调用页
+ * - 部分页面另配合 useGatewayStore + WebSocket 做实时数据，不仅依赖本文件
+ */
 const BASE = '/api'
 
 async function get<T = any>(path: string): Promise<T> {
@@ -39,6 +45,7 @@ async function put<T = any>(path: string, body?: any): Promise<T> {
   return res.json()
 }
 
+/** 与 server/routes.ts 路径对齐；rpc() 可透传任意网关方法名供少数未封装的调用 */
 export const api = {
   health: () => get<{ ok: boolean; connected: boolean; hasScopes: boolean; pairingStatus: string }>('/health'),
   systemResources: () => get('/system/resources'),
@@ -86,4 +93,11 @@ export const api = {
   snapshot: () => get('/snapshot'),
   rpc: (method: string, params?: any) => post('/rpc', { method, params }),
   updateRun: () => post('/update/run'),
+  /** 本面板 Node 实际连接的 Gateway（与设置页可编辑项一致） */
+  panelGatewayGet: () =>
+    get<{ ok: boolean; data: { wsUrl: string; displayUrl: string; source: 'panel' | 'env' | 'default' } }>(
+      '/settings/panel-gateway',
+    ),
+  panelGatewaySet: (url: string) => post('/settings/panel-gateway', { url }),
+  panelGatewayClear: () => del('/settings/panel-gateway'),
 }

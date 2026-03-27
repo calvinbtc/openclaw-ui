@@ -76,8 +76,86 @@ export default function Dashboard() {
 
   const [upgradeLoading, setUpgradeLoading] = useState(false)
   const [upgradeFeedback, setUpgradeFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+  const [tokenSummary, setTokenSummary] = useState<{
+    loading: boolean
+    totalTokens: number
+    totalCost: number
+    topAgent: string
+    topAgentTokens: number
+    modelCount: number
+    sessionCount: number
+    error: string | null
+  }>({
+    loading: true,
+    totalTokens: 0,
+    totalCost: 0,
+    topAgent: '—',
+    topAgentTokens: 0,
+    modelCount: 0,
+    sessionCount: 0,
+    error: null,
+  })
 
   useEffect(() => { refresh() }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        setTokenSummary((prev) => ({ ...prev, loading: true, error: null }))
+        const usage = await api.usage() as {
+          sessions?: Array<{
+            key: string
+            label?: string
+            usage?: {
+              totalTokens?: number
+              totalCost?: number
+              modelUsage?: Array<{ provider: string; model: string }>
+            }
+          }>
+        }
+        if (cancelled) return
+        const sessionsList = usage.sessions ?? []
+        const byAgent = new Map<string, number>()
+        const modelSet = new Set<string>()
+        let totalTokens = 0
+        let totalCost = 0
+        for (const session of sessionsList) {
+          const tokens = session.usage?.totalTokens ?? 0
+          const cost = session.usage?.totalCost ?? 0
+          totalTokens += tokens
+          totalCost += cost
+          const agentName = session.label?.trim() || session.key.split(':').slice(-2).join(' · ') || session.key
+          byAgent.set(agentName, (byAgent.get(agentName) ?? 0) + tokens)
+          for (const model of session.usage?.modelUsage ?? []) {
+            modelSet.add(`${model.provider}/${model.model}`)
+          }
+        }
+        const topAgentEntry = [...byAgent.entries()].sort((a, b) => b[1] - a[1])[0]
+        setTokenSummary({
+          loading: false,
+          totalTokens,
+          totalCost,
+          topAgent: topAgentEntry?.[0] ?? '—',
+          topAgentTokens: topAgentEntry?.[1] ?? 0,
+          modelCount: modelSet.size,
+          sessionCount: sessionsList.length,
+          error: null,
+        })
+      } catch (e) {
+        if (!cancelled) {
+          setTokenSummary((prev) => ({
+            ...prev,
+            loading: false,
+            error: e instanceof Error ? e.message : '加载失败',
+          }))
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const version = gatewayData?.version ?? updateAvailable?.currentVersion ?? '?'
   const latestVersion = updateAvailable?.latestVersion
@@ -234,6 +312,47 @@ export default function Dashboard() {
           color={connected ? "bg-emerald-500/10 text-emerald-600" : "bg-rose-500/10 text-rose-600"}
         />
       </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-base flex items-center gap-2">
+            <CircleDollarSign className="w-4 h-4" /> 今日 Token 摘要
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {tokenSummary.loading ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              正在加载今日用量摘要…
+            </div>
+          ) : tokenSummary.error ? (
+            <div className="text-sm text-rose-600">{tokenSummary.error}</div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+              <div className="rounded-lg border bg-muted/40 p-4">
+                <p className="text-xs text-muted-foreground">今日总 Token</p>
+                <p className="text-2xl font-bold mt-1">{(tokenSummary.totalTokens / 1000).toFixed(1)}K</p>
+                <p className="text-xs text-muted-foreground mt-1">来自 {tokenSummary.sessionCount} 个会话</p>
+              </div>
+              <div className="rounded-lg border bg-muted/40 p-4">
+                <p className="text-xs text-muted-foreground">今日估算成本</p>
+                <p className="text-2xl font-bold mt-1">${tokenSummary.totalCost.toFixed(4)}</p>
+                <p className="text-xs text-muted-foreground mt-1">按当前用量接口汇总</p>
+              </div>
+              <div className="rounded-lg border bg-muted/40 p-4">
+                <p className="text-xs text-muted-foreground">最高消耗代理</p>
+                <p className="text-lg font-bold mt-1 truncate" title={tokenSummary.topAgent}>{tokenSummary.topAgent}</p>
+                <p className="text-xs text-muted-foreground mt-1">{(tokenSummary.topAgentTokens / 1000).toFixed(1)}K Token</p>
+              </div>
+              <div className="rounded-lg border bg-muted/40 p-4">
+                <p className="text-xs text-muted-foreground">活跃模型数</p>
+                <p className="text-2xl font-bold mt-1">{tokenSummary.modelCount}</p>
+                <p className="text-xs text-muted-foreground mt-1">今日已调用模型</p>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Channels overview */}

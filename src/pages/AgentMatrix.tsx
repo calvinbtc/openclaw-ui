@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Bot, Plus, Clock, Zap, Hand, ArrowRightLeft,
   MoreVertical, Pause, Play, Trash2, Edit, MonitorCog, X, Settings2,
-  Brain, Shield, Loader2, RefreshCw,
+  Brain, Shield, Loader2, RefreshCw, Download, Upload, RotateCcw,
 } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -13,6 +13,7 @@ import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { toast } from '@/lib/toast'
 import { useGatewayStore } from '@/stores/gateway'
+import { clearLocalDraft, downloadJsonFile, loadLocalDraft, pickJsonFile, saveLocalDraft } from '@/lib/local-draft'
 
 type AgentStatus = 'working' | 'idle' | 'waiting' | 'error' | 'paused'
 type TriggerType = 'manual' | 'scheduled' | 'event' | 'delegated'
@@ -63,6 +64,21 @@ interface ParsedConfigSlice {
 }
 
 const DEFAULT_CONTEXT_TOKENS = 200_000
+const AGENTS_DRAFT_KEY = 'openclaw-ui-agent-matrix-draft'
+
+type BoundaryPermission = {
+  label: string
+  value: string
+  enabled: boolean
+}
+
+const DEFAULT_BOUNDARIES: BoundaryPermission[] = [
+  { label: '文件系统访问', value: '~/project/**', enabled: true },
+  { label: '网络访问', value: '允许出站请求', enabled: true },
+  { label: '命令执行', value: 'npm, git, node', enabled: true },
+  { label: '系统操作', value: '禁止', enabled: false },
+  { label: '敏感文件', value: '禁止 .env, credentials', enabled: false },
+]
 
 const statusConfig: Record<AgentStatus, { label: string; color: string; dotColor: string }> = {
   working: { label: '工作中', color: 'text-emerald-600 bg-emerald-500/10', dotColor: 'bg-emerald-500' },
@@ -308,11 +324,13 @@ function AgentCard({
   onSelect,
   menuOpenAgentId,
   setMenuOpenAgentId,
+  onTogglePause,
 }: {
   agent: AgentInfo
   onSelect: (a: AgentInfo) => void
   menuOpenAgentId: string | null
   setMenuOpenAgentId: (id: string | null) => void
+  onTogglePause: (a: AgentInfo) => void
 }) {
   const sc = statusConfig[agent.status]
   const tc = triggerIcons[agent.triggerType]
@@ -389,11 +407,11 @@ function AgentCard({
                   type="button"
                   className="w-full text-left px-3 py-2 hover:bg-accent transition-colors"
                   onClick={() => {
-                    toast('暂停功能需要 Gateway 支持', 'info')
+                    onTogglePause(agent)
                     setMenuOpenAgentId(null)
                   }}
                 >
-                  暂停
+                  {agent.status === 'paused' ? '恢复' : '暂停'}
                 </button>
               </div>
             )}
@@ -456,16 +474,29 @@ function AgentDetailPanel({
   modelsGrouped,
   onRefresh,
   onMainSessionModelApplied,
+  savedPrompt,
+  savedBoundaries,
+  onSavePrompt,
+  onSaveBoundaries,
+  onTogglePause,
+  onDelete,
 }: {
   agent: AgentInfo
   onClose: () => void
   modelsGrouped: { provider: string; models: ApiModelRow[] }[]
   onRefresh: () => Promise<void>
   onMainSessionModelApplied: (fullModel: string) => void
+  savedPrompt?: string
+  savedBoundaries: BoundaryPermission[]
+  onSavePrompt: (agentId: string, prompt: string) => void
+  onSaveBoundaries: (agentId: string, boundaries: BoundaryPermission[]) => void
+  onTogglePause: (agent: AgentInfo) => void
+  onDelete: (agent: AgentInfo) => void
 }) {
   const sc = statusConfig[agent.status]
   const [promptText, setPromptText] = useState('')
   const [promptLoading, setPromptLoading] = useState(true)
+  const [boundaries, setBoundaries] = useState<BoundaryPermission[]>(savedBoundaries)
 
   const [selectedModelFull, setSelectedModelFull] = useState<string | null>(null)
   const [modelApplyLoading, setModelApplyLoading] = useState(false)
@@ -479,7 +510,11 @@ function AgentDetailPanel({
   }, [agent.id])
 
   useEffect(() => {
-    const placeholder = `未能从网关加载系统提示词。你可在此填写「${agent.name}」的角色说明（仅本地草稿，需通过网关 API 保存）。`
+    setBoundaries(savedBoundaries)
+  }, [savedBoundaries, agent.id])
+
+  useEffect(() => {
+    const placeholder = savedPrompt || `未能从网关加载系统提示词。你可在此填写「${agent.name}」的角色说明（仅本地草稿，需通过网关 API 保存）。`
     let cancelled = false
     setPromptLoading(true)
     setPromptText(placeholder)
@@ -558,11 +593,17 @@ function AgentDetailPanel({
             </div>
             <div className="flex gap-2">
               {agent.status === 'working' ? (
-                <Button variant="outline" size="sm"><Pause className="w-3.5 h-3.5 mr-1.5" /> 暂停</Button>
+                <Button variant="outline" size="sm" onClick={() => onTogglePause(agent)}>
+                  <Pause className="w-3.5 h-3.5 mr-1.5" /> 暂停
+                </Button>
               ) : (
-                <Button variant="outline" size="sm"><Play className="w-3.5 h-3.5 mr-1.5" /> 恢复</Button>
+                <Button variant="outline" size="sm" onClick={() => onTogglePause(agent)}>
+                  <Play className="w-3.5 h-3.5 mr-1.5" /> 恢复
+                </Button>
               )}
-              <Button variant="outline" size="sm" className="text-destructive"><Trash2 className="w-3.5 h-3.5 mr-1.5" /> 删除</Button>
+              <Button variant="outline" size="sm" className="text-destructive" onClick={() => onDelete(agent)}>
+                <Trash2 className="w-3.5 h-3.5 mr-1.5" /> 删除
+              </Button>
             </div>
           </TabsContent>
 
@@ -674,7 +715,12 @@ function AgentDetailPanel({
                 onChange={(e) => setPromptText(e.target.value)}
               />
             )}
-            <Button className="w-full" size="sm" disabled={promptLoading}>
+            <Button
+              className="w-full"
+              size="sm"
+              disabled={promptLoading}
+              onClick={() => onSavePrompt(agent.id, promptText)}
+            >
               <Edit className="w-3.5 h-3.5 mr-1.5" /> 保存设定
             </Button>
           </TabsContent>
@@ -684,27 +730,27 @@ function AgentDetailPanel({
               <Shield className="w-4 h-4 text-primary" />
               <p className="text-sm font-medium">权限边界配置</p>
             </div>
-            {[
-              { l: '文件系统访问', v: '~/project/**', on: true },
-              { l: '网络访问', v: '允许出站请求', on: true },
-              { l: '命令执行', v: 'npm, git, node', on: true },
-              { l: '系统操作', v: '禁止', on: false },
-              { l: '敏感文件', v: '禁止 .env, credentials', on: false },
-            ].map((perm) => (
-              <div key={perm.l} className="flex items-center justify-between p-3 rounded-lg border">
+            {boundaries.map((perm) => (
+              <div key={perm.label} className="flex items-center justify-between p-3 rounded-lg border">
                 <div>
-                  <p className="text-sm font-medium">{perm.l}</p>
-                  <p className="text-xs text-muted-foreground">{perm.v}</p>
+                  <p className="text-sm font-medium">{perm.label}</p>
+                  <p className="text-xs text-muted-foreground">{perm.value}</p>
                 </div>
-                <div className={cn(
-                  'w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer',
-                  perm.on ? 'bg-emerald-500 justify-end' : 'bg-muted justify-start',
-                )}>
+                <button
+                  type="button"
+                  onClick={() => setBoundaries((prev) => prev.map((item) => (
+                    item.label === perm.label ? { ...item, enabled: !item.enabled } : item
+                  )))}
+                  className={cn(
+                    'w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer',
+                    perm.enabled ? 'bg-emerald-500 justify-end' : 'bg-muted justify-start',
+                  )}
+                >
                   <div className="w-4 h-4 rounded-full bg-white shadow mx-0.5" />
-                </div>
+                </button>
               </div>
             ))}
-            <Button className="w-full" size="sm">
+            <Button className="w-full" size="sm" onClick={() => onSaveBoundaries(agent.id, boundaries)}>
               <Settings2 className="w-3.5 h-3.5 mr-1.5" /> 保存权限配置
             </Button>
           </TabsContent>
@@ -725,7 +771,14 @@ export default function AgentMatrix() {
   const [parsedConfig, setParsedConfig] = useState<ParsedConfigSlice | null>(null)
 
   const [selectedAgent, setSelectedAgent] = useState<AgentInfo | null>(null)
+  const [menuOpenAgentId, setMenuOpenAgentId] = useState<string | null>(null)
   const [filter, setFilter] = useState<AgentStatus | 'all'>('all')
+  const [statusOverrides, setStatusOverrides] = useState<Record<string, AgentStatus>>({})
+  const [savedPrompts, setSavedPrompts] = useState<Record<string, string>>({})
+  const [savedBoundaries, setSavedBoundaries] = useState<Record<string, BoundaryPermission[]>>({})
+  const [hiddenAgentIds, setHiddenAgentIds] = useState<string[]>([])
+  const [customAgents, setCustomAgents] = useState<AgentInfo[]>([])
+  const [draftHydrated, setDraftHydrated] = useState(false)
   const [mainSessionModelOverride, setMainSessionModelOverride] = useState<{
     provider: string
     model: string
@@ -779,15 +832,191 @@ export default function AgentMatrix() {
       Array.isArray(gatewayAgents) && gatewayAgents.length > 0
         ? buildAgentInfos(gatewayAgents as Record<string, unknown>[], sessions, parsedConfig)
         : []
-    if (!mainSessionModelOverride) return base
-    return base.map((a) =>
-      a.id === 'main'
+    const mergedBase = base.map((a) => {
+      const next = mainSessionModelOverride && a.id === 'main'
         ? { ...a, provider: mainSessionModelOverride.provider, model: mainSessionModelOverride.model }
-        : a,
-    )
-  }, [gatewayAgents, sessions, parsedConfig, mainSessionModelOverride])
+        : a
+      return statusOverrides[next.id] ? { ...next, status: statusOverrides[next.id] } : next
+    })
+    const mergedCustom = customAgents.map((a) => statusOverrides[a.id] ? { ...a, status: statusOverrides[a.id] } : a)
+    return [...mergedBase, ...mergedCustom].filter((a) => !hiddenAgentIds.includes(a.id))
+  }, [gatewayAgents, sessions, parsedConfig, mainSessionModelOverride, statusOverrides, hiddenAgentIds, customAgents])
 
   const filtered = filter === 'all' ? agents : agents.filter((a) => a.status === filter)
+  const hasLocalDraft =
+    Object.keys(statusOverrides).length > 0 ||
+    Object.keys(savedPrompts).length > 0 ||
+    Object.keys(savedBoundaries).length > 0 ||
+    hiddenAgentIds.length > 0 ||
+    customAgents.length > 0 ||
+    mainSessionModelOverride != null
+
+  useEffect(() => {
+    if (draftHydrated) return
+    const stored = loadLocalDraft<{
+      statusOverrides?: Record<string, AgentStatus>
+      savedPrompts?: Record<string, string>
+      savedBoundaries?: Record<string, BoundaryPermission[]>
+      hiddenAgentIds?: string[]
+      customAgents?: AgentInfo[]
+      mainSessionModelOverride?: { provider: string; model: string } | null
+    }>(AGENTS_DRAFT_KEY)
+    if (stored) {
+      setStatusOverrides(stored.statusOverrides ?? {})
+      setSavedPrompts(stored.savedPrompts ?? {})
+      setSavedBoundaries(stored.savedBoundaries ?? {})
+      setHiddenAgentIds(stored.hiddenAgentIds ?? [])
+      setCustomAgents(stored.customAgents ?? [])
+      setMainSessionModelOverride(stored.mainSessionModelOverride ?? null)
+    }
+    setDraftHydrated(true)
+  }, [draftHydrated])
+
+  useEffect(() => {
+    if (!draftHydrated) return
+    if (hasLocalDraft) {
+      saveLocalDraft(AGENTS_DRAFT_KEY, {
+        statusOverrides,
+        savedPrompts,
+        savedBoundaries,
+        hiddenAgentIds,
+        customAgents,
+        mainSessionModelOverride,
+      })
+    } else {
+      clearLocalDraft(AGENTS_DRAFT_KEY)
+    }
+  }, [
+    draftHydrated,
+    hasLocalDraft,
+    statusOverrides,
+    savedPrompts,
+    savedBoundaries,
+    hiddenAgentIds,
+    customAgents,
+    mainSessionModelOverride,
+  ])
+
+  useEffect(() => {
+    if (!selectedAgent) return
+    const latest = agents.find((agent) => agent.id === selectedAgent.id)
+    if (!latest) {
+      setSelectedAgent(null)
+      return
+    }
+    if (
+      latest.status !== selectedAgent.status ||
+      latest.model !== selectedAgent.model ||
+      latest.provider !== selectedAgent.provider ||
+      latest.currentTask !== selectedAgent.currentTask ||
+      latest.tokensToday !== selectedAgent.tokensToday ||
+      latest.sessionCount !== selectedAgent.sessionCount
+    ) {
+      setSelectedAgent((prev) => (prev ? { ...prev, ...latest } : prev))
+    }
+  }, [agents, selectedAgent])
+
+  const handleTogglePause = useCallback((agent: AgentInfo) => {
+    const nextStatus: AgentStatus = agent.status === 'paused' ? 'idle' : 'paused'
+    setStatusOverrides((prev) => ({ ...prev, [agent.id]: nextStatus }))
+    setSelectedAgent((prev) => prev && prev.id === agent.id ? { ...prev, status: nextStatus } : prev)
+    toast(nextStatus === 'paused' ? `已暂停 ${agent.name}` : `已恢复 ${agent.name}`, 'success')
+  }, [])
+
+  const handleDeleteAgent = useCallback((agent: AgentInfo) => {
+    if (!window.confirm(`确认移除代理「${agent.name}」吗？`)) return
+    setHiddenAgentIds((prev) => [...new Set([...prev, agent.id])])
+    setCustomAgents((prev) => prev.filter((item) => item.id !== agent.id))
+    setSelectedAgent(null)
+    toast(`已移除 ${agent.name}`, 'success')
+  }, [])
+
+  const handleSavePrompt = useCallback((agentId: string, prompt: string) => {
+    setSavedPrompts((prev) => ({ ...prev, [agentId]: prompt }))
+    toast('角色设定已保存为本地草稿', 'success')
+  }, [])
+
+  const handleSaveBoundaries = useCallback((agentId: string, boundaries: BoundaryPermission[]) => {
+    setSavedBoundaries((prev) => ({ ...prev, [agentId]: boundaries.map((item) => ({ ...item })) }))
+    toast('权限边界已保存', 'success')
+  }, [])
+
+  const handleAddAgent = () => {
+    const name = window.prompt('请输入新代理 ID', `agent-${customAgents.length + 1}`)
+    if (!name || !name.trim()) return
+    const id = name.trim()
+    const exists = agents.some((agent) => agent.id === id)
+    if (exists) {
+      toast('该代理已存在', 'error')
+      return
+    }
+    const newAgent: AgentInfo = {
+      id,
+      name: id,
+      role: '自定义代理',
+      status: 'idle',
+      model: mainSessionModelOverride?.model ?? '—',
+      provider: mainSessionModelOverride?.provider ?? '—',
+      currentTask: '等待分配任务',
+      triggerType: 'manual',
+      tokensToday: 0,
+      costToday: 0,
+      contextUsage: 0,
+      uptime: '—',
+      memoryStatus: '—',
+      sessionCount: 0,
+    }
+    setCustomAgents((prev) => [...prev, newAgent])
+    setHiddenAgentIds((prev) => prev.filter((item) => item !== id))
+    toast(`已新增代理 ${id}`, 'success')
+  }
+
+  const handleExportDraft = () => {
+    downloadJsonFile(`openclaw-agent-matrix-draft-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, {
+      exportedAt: new Date().toISOString(),
+      statusOverrides,
+      savedPrompts,
+      savedBoundaries,
+      hiddenAgentIds,
+      customAgents,
+      mainSessionModelOverride,
+    })
+    toast('代理矩阵草稿已导出', 'success')
+  }
+
+  const handleImportDraft = async () => {
+    try {
+      const payload = await pickJsonFile() as {
+        statusOverrides?: Record<string, AgentStatus>
+        savedPrompts?: Record<string, string>
+        savedBoundaries?: Record<string, BoundaryPermission[]>
+        hiddenAgentIds?: string[]
+        customAgents?: AgentInfo[]
+        mainSessionModelOverride?: { provider: string; model: string } | null
+      }
+      setStatusOverrides(payload.statusOverrides ?? {})
+      setSavedPrompts(payload.savedPrompts ?? {})
+      setSavedBoundaries(payload.savedBoundaries ?? {})
+      setHiddenAgentIds(payload.hiddenAgentIds ?? [])
+      setCustomAgents(payload.customAgents ?? [])
+      setMainSessionModelOverride(payload.mainSessionModelOverride ?? null)
+      toast('代理矩阵草稿已导入', 'success')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '导入失败', 'error')
+    }
+  }
+
+  const handleResetDraft = () => {
+    if (!window.confirm('确认丢弃代理矩阵本地草稿并恢复为网关数据吗？')) return
+    setStatusOverrides({})
+    setSavedPrompts({})
+    setSavedBoundaries({})
+    setHiddenAgentIds([])
+    setCustomAgents([])
+    setMainSessionModelOverride(null)
+    clearLocalDraft(AGENTS_DRAFT_KEY)
+    toast('已恢复为 Gateway 数据', 'success')
+  }
 
   return (
     <div className="space-y-6">
@@ -801,11 +1030,37 @@ export default function AgentMatrix() {
             <RefreshCw className={cn('w-4 h-4 mr-2', initialLoading && 'animate-spin')} />
             刷新
           </Button>
-          <Button size="sm" disabled={initialLoading}>
+          <Button size="sm" disabled={initialLoading} onClick={handleAddAgent}>
             <Plus className="w-4 h-4 mr-2" /> 新增代理
           </Button>
         </div>
       </div>
+
+      <Card className={cn(
+        'border-dashed',
+        hasLocalDraft ? 'border-amber-500/40 bg-amber-500/5' : 'border-border/60',
+      )}>
+        <CardContent className="p-4 flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-sm">
+            <p className="font-medium">Agent 矩阵当前含本地草稿能力</p>
+            <p className="text-muted-foreground text-xs mt-1">
+              角色设定、权限边界、暂停状态和自定义代理目前仅保存在面板本地，不会直接修改网关内部配置。
+              {hasLocalDraft ? ' 当前存在未同步到网关的本地变更。' : ' 当前显示的是网关实时数据。'}
+            </p>
+          </div>
+          <div className="flex gap-2 flex-wrap">
+            <Button variant="outline" size="sm" onClick={() => void handleImportDraft()}>
+              <Upload className="w-4 h-4 mr-2" /> 导入草稿
+            </Button>
+            <Button variant="outline" size="sm" onClick={handleExportDraft}>
+              <Download className="w-4 h-4 mr-2" /> 导出草稿
+            </Button>
+            <Button variant="outline" size="sm" disabled={!hasLocalDraft} onClick={handleResetDraft}>
+              <RotateCcw className="w-4 h-4 mr-2" /> 恢复网关数据
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
 
       {fetchError && (
         <div
@@ -869,7 +1124,14 @@ export default function AgentMatrix() {
                 </Card>
               ))
             : filtered.map((agent) => (
-                <AgentCard key={agent.id} agent={agent} onSelect={setSelectedAgent} />
+                <AgentCard
+                  key={agent.id}
+                  agent={agent}
+                  onSelect={setSelectedAgent}
+                  menuOpenAgentId={menuOpenAgentId}
+                  setMenuOpenAgentId={setMenuOpenAgentId}
+                  onTogglePause={handleTogglePause}
+                />
               ))}
         </div>
       )}
@@ -884,6 +1146,12 @@ export default function AgentMatrix() {
             modelsGrouped={modelsGrouped}
             onRefresh={loadInitial}
             onMainSessionModelApplied={handleMainSessionModelApplied}
+            savedPrompt={savedPrompts[selectedAgent.id]}
+            savedBoundaries={savedBoundaries[selectedAgent.id] ?? DEFAULT_BOUNDARIES}
+            onSavePrompt={handleSavePrompt}
+            onSaveBoundaries={handleSaveBoundaries}
+            onTogglePause={handleTogglePause}
+            onDelete={handleDeleteAgent}
           />
         </>
       )}

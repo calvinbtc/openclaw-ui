@@ -1,3 +1,9 @@
+/**
+ * 连接本仓库 Node 服务提供的 `/ws`（与 server/index.ts 中 WebSocketServer 一致）。
+ *
+ * 消息：`type` 字段区分（如 init、connection-state、system-resources、gateway-event）。
+ * 页面初始化后 useGatewayStore.init() 会注册监听器；断线约 3s 自动重连。
+ */
 type MessageHandler = (msg: any) => void
 
 class WsClient {
