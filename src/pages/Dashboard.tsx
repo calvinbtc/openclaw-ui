@@ -1,17 +1,92 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   Activity, Bot, Cpu, HardDrive, RefreshCw, Power, AlertTriangle,
   TrendingUp, TrendingDown, Zap, CheckCircle2, Clock, ArrowUpRight,
-  CircleDollarSign, Wifi, WifiOff, ShieldAlert, Radio, Loader2,
+  CircleDollarSign, Wifi, WifiOff, ShieldAlert, Radio, Loader2, Stethoscope,
 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
+import { PanelAuditStrip } from '@/components/PanelAuditStrip'
+import { HighRiskActionButton } from '@/components/HighRiskActionButton'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
+import type { UsagePayload } from '@/lib/usage-types'
+import {
+  buildInterventionActivityItems,
+  buildInterventionRecordCounts,
+} from '@/lib/interventions'
 import { useGatewayStore } from '@/stores/gateway'
+import { usePanelInterventionsStore } from '@/stores/panel-interventions'
+import { usePanelPolicyStore } from '@/stores/panel-policy'
 import { Link } from 'react-router-dom'
+
+interface DashboardSessionRow {
+  key: string
+  label?: string
+  displayName?: string
+  status?: string
+  runtimeMs?: number
+}
+
+interface DashboardSessionsSummary {
+  count: number
+  recent: DashboardSessionRow[]
+}
+
+function extractDashboardSessionRows(snapshot: unknown): DashboardSessionRow[] {
+  if (!snapshot || typeof snapshot !== 'object') return []
+  const root = snapshot as Record<string, unknown>
+  if (Array.isArray(root.recent)) return root.recent as DashboardSessionRow[]
+  return []
+}
+
+function normalizeDashboardSessionsPayload(payload: unknown): DashboardSessionsSummary {
+  if (!payload || typeof payload !== 'object') return { count: 0, recent: [] }
+  const root = payload as Record<string, unknown>
+  const data =
+    root.ok === true && root.data && typeof root.data === 'object'
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const sessionsRaw =
+    Array.isArray(data.sessions)
+      ? data.sessions
+      : Array.isArray(data.recent)
+        ? data.recent
+        : []
+  const recent = sessionsRaw.filter(
+    (item): item is DashboardSessionRow => item != null && typeof item === 'object' && 'key' in item,
+  )
+
+  const count =
+    typeof data.count === 'number'
+      ? data.count
+      : recent.length
+
+  return { count, recent }
+}
+
+function resolveDashboardAgentId(sessionKey: string): string | null {
+  const parts = sessionKey.split(':')
+  if (parts[0] !== 'agent' || parts.length < 2) return null
+  return parts[1] || null
+}
+
+function isRunningStatus(status: string | undefined): boolean {
+  const x = (status ?? '').toLowerCase()
+  return x === 'running' || x === 'working' || x === 'active'
+}
+
+function isErrorStatus(status: string | undefined): boolean {
+  const x = (status ?? '').toLowerCase()
+  return x === 'error' || x === 'failed'
+}
+
+function dashboardAgentId(agent: Record<string, unknown>): string {
+  return String(agent.agentId ?? agent.id ?? '').trim()
+}
 
 function StatCard({ icon: Icon, label, value, sub, trend, color }: {
   icon: React.ElementType; label: string; value: string; sub?: string; trend?: 'up' | 'down'; color: string
@@ -70,7 +145,7 @@ export default function Dashboard() {
   const {
     connected, hasScopes, pairingStatus,
     gatewayData, agents, channels, channelOrder, channelLabels,
-    sessions, systemResources, updateAvailable, presence,
+    systemResources, updateAvailable, presence,
     loading, refresh,
   } = useGatewayStore()
 
@@ -95,27 +170,96 @@ export default function Dashboard() {
     sessionCount: 0,
     error: null,
   })
+  const [controlActions, setControlActions] = useState<
+    Array<{
+      key: string
+      label: string
+      description: string
+      available: boolean
+      matchedMethod: string | null
+      reason: string
+    }>
+  >([])
+  const [controlActionsLoading, setControlActionsLoading] = useState(true)
+  const [controlActionBusy, setControlActionBusy] = useState<string | null>(null)
+  const [controlActionFeedback, setControlActionFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+  const readOnly = usePanelPolicyStore((s) => s.readOnly)
+  const allowMutations = usePanelPolicyStore((s) => s.allowMutations)
+  const interventionDraft = usePanelInterventionsStore((s) => s.map)
+  const [dashboardSessions, setDashboardSessions] = useState<DashboardSessionsSummary>({ count: 0, recent: [] })
 
-  useEffect(() => { refresh() }, [])
+  const loadDashboardSessions = async () => {
+    try {
+      const res = await api.sessions()
+      setDashboardSessions(normalizeDashboardSessionsPayload(res))
+    } catch {
+      setDashboardSessions({ count: 0, recent: [] })
+    }
+  }
+
+  const handleRefresh = async () => {
+    await Promise.all([refresh(), loadDashboardSessions()])
+  }
+
+  useEffect(() => {
+    void handleRefresh()
+  }, [])
+
+  useEffect(() => {
+    void usePanelInterventionsStore.getState().hydrate()
+    const refresh = () => {
+      void usePanelInterventionsStore.getState().hydrate()
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh()
+    }
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        setControlActionsLoading(true)
+        const res = await api.systemActions() as {
+          ok?: boolean
+          data?: {
+            actions?: Array<{
+              key: string
+              label: string
+              description: string
+              available: boolean
+              matchedMethod: string | null
+              reason: string
+            }>
+          }
+        }
+        if (cancelled) return
+        setControlActions(res.data?.actions ?? [])
+      } catch {
+        if (!cancelled) setControlActions([])
+      } finally {
+        if (!cancelled) setControlActionsLoading(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [connected])
 
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       try {
         setTokenSummary((prev) => ({ ...prev, loading: true, error: null }))
-        const usage = await api.usage() as {
-          sessions?: Array<{
-            key: string
-            label?: string
-            usage?: {
-              totalTokens?: number
-              totalCost?: number
-              modelUsage?: Array<{ provider: string; model: string }>
-            }
-          }>
-        }
+        const usage = await api.usage() as UsagePayload
         if (cancelled) return
-        const sessionsList = usage.sessions ?? []
+        const sessionsList = usage.sessions
         const byAgent = new Map<string, number>()
         const modelSet = new Set<string>()
         let totalTokens = 0
@@ -164,6 +308,13 @@ export default function Dashboard() {
 
   const handleGatewayUpgrade = async () => {
     if (!latestVersion) return
+    if (readOnly || !allowMutations) {
+      setUpgradeFeedback({
+        type: 'error',
+        text: readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作',
+      })
+      return
+    }
     setUpgradeLoading(true)
     setUpgradeFeedback(null)
     try {
@@ -171,7 +322,7 @@ export default function Dashboard() {
       if (res.ok) {
         setUpgradeFeedback({ type: 'success', text: '升级任务已触发' })
         window.setTimeout(() => setUpgradeFeedback(null), 4000)
-        await refresh()
+        await Promise.all([refresh(), loadDashboardSessions()])
       } else {
         setUpgradeFeedback({ type: 'error', text: res.error ?? '升级失败' })
         window.setTimeout(() => setUpgradeFeedback(null), 5000)
@@ -187,24 +338,135 @@ export default function Dashboard() {
     }
   }
 
+  const reloadControlActions = async () => {
+    const res = await api.systemActions() as {
+      ok?: boolean
+      data?: {
+        actions?: Array<{
+          key: string
+          label: string
+          description: string
+          available: boolean
+          matchedMethod: string | null
+          reason: string
+        }>
+      }
+    }
+    setControlActions(res.data?.actions ?? [])
+  }
+
+  const handleControlAction = async (actionKey: string) => {
+    if (readOnly || !allowMutations) {
+      setControlActionFeedback({
+        type: 'error',
+        text: readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作',
+      })
+      return
+    }
+    setControlActionBusy(actionKey)
+    setControlActionFeedback(null)
+    try {
+      const res = await api.systemActionRun(actionKey) as { ok?: boolean; error?: string }
+      if (!res.ok) throw new Error(res.error || '执行失败')
+      setControlActionFeedback({
+        type: 'success',
+        text: actionKey === 'doctor' ? '诊断已触发' : '控制动作已触发',
+      })
+      await Promise.all([refresh(), loadDashboardSessions()])
+      await reloadControlActions()
+    } catch (e) {
+      setControlActionFeedback({
+        type: 'error',
+        text: e instanceof Error ? e.message : '执行失败',
+      })
+    } finally {
+      setControlActionBusy(null)
+      window.setTimeout(() => setControlActionFeedback(null), 5000)
+    }
+  }
+
   const channelCount = channelOrder.length
   const runningChannels = Object.values(channels).filter((c: any) => c?.running).length
-  const sessionCount = sessions?.count ?? 0
+  const sessionCount = dashboardSessions.count
+  const interventionRecords = useMemo(() => Object.values(interventionDraft), [interventionDraft])
+  const sessionTitleByKey = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const session of dashboardSessions.recent) {
+      map.set(session.key, session.displayName || session.label || session.key)
+    }
+    return map
+  }, [dashboardSessions.recent])
+  const interventionCounts = useMemo(() => buildInterventionRecordCounts(interventionRecords), [interventionRecords])
+  const recentInterventionActivities = useMemo(
+    () => buildInterventionActivityItems(interventionRecords, sessionTitleByKey).slice(0, 5),
+    [interventionRecords, sessionTitleByKey],
+  )
+  const recentSessions = dashboardSessions.recent
+  const defaultAgent = useMemo(
+    () => (agents as Array<Record<string, unknown>>).find((agent) => agent.isDefault === true) ?? null,
+    [agents],
+  )
+  const agentStatusSummary = useMemo(() => {
+    const sessionMap = new Map<string, DashboardSessionRow[]>()
+    for (const session of recentSessions) {
+      const agentId = resolveDashboardAgentId(session.key)
+      if (!agentId) continue
+      if (!sessionMap.has(agentId)) sessionMap.set(agentId, [])
+      sessionMap.get(agentId)!.push(session)
+    }
+
+    let working = 0
+    let idle = 0
+    let error = 0
+
+    for (const agent of agents as Array<Record<string, unknown>>) {
+      const agentId = String(agent.agentId ?? agent.id ?? '')
+      if (!agentId) continue
+      const heartbeat = (agent.heartbeat ?? {}) as { enabled?: boolean }
+      const list = sessionMap.get(agentId) ?? []
+      if (list.some((item) => isErrorStatus(item.status))) {
+        error += 1
+      } else if (heartbeat.enabled || list.some((item) => isRunningStatus(item.status))) {
+        working += 1
+      } else {
+        idle += 1
+      }
+    }
+
+    return { working, idle, error }
+  }, [agents, recentSessions])
+  const pendingItems = useMemo(() => {
+    const errorSessions = recentSessions.filter((item) => isErrorStatus(item.status))
+    const longRunningSessions = recentSessions.filter(
+      (item) => isRunningStatus(item.status) && typeof item.runtimeMs === 'number' && item.runtimeMs >= 30 * 60 * 1000,
+    )
+    return {
+      approvals: interventionCounts.pending,
+      blocked: interventionCounts.onHold,
+      errorSessions,
+      longRunningSessions,
+    }
+  }, [interventionCounts.onHold, interventionCounts.pending, recentSessions])
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
           <h1 className="text-2xl font-bold">系统总览</h1>
           <p className="text-sm text-muted-foreground mt-1">OpenClaw AI 员工团队运行状态一览</p>
         </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
+        <div className="flex gap-2 w-full sm:w-auto">
+          <Button variant="outline" size="sm" onClick={() => void handleRefresh()} disabled={loading}>
             <RefreshCw className={cn("w-4 h-4 mr-2", loading && "animate-spin")} />
             刷新
           </Button>
         </div>
       </div>
+
+      <PanelAuditStrip
+        scope="control"
+        label="总览快捷控制、Gateway 升级（update.run）等动作的审计摘要；关闭后仍可在协作页事件流中查看后续推送。"
+      />
 
       {/* Pairing warning */}
       {pairingStatus === 'pending' && (
@@ -241,18 +503,21 @@ export default function Dashboard() {
             {latestVersion && version !== latestVersion && (
               <>
                 <Badge variant="warning">有新版本 v{latestVersion}</Badge>
-                <Button
+                <HighRiskActionButton
                   variant="default"
                   size="sm"
                   className="h-7"
-                  disabled={upgradeLoading}
-                  onClick={() => void handleGatewayUpgrade()}
-                >
-                  {upgradeLoading && (
-                    <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" aria-hidden />
-                  )}
-                  升级到 v{latestVersion}
-                </Button>
+                  idleLabel={`升级到 v${latestVersion}`}
+                  confirmLabel="确认触发升级"
+                  busyLabel="执行中…"
+                  riskLabel="影响运行态"
+                  riskMeta="升级期间可能短暂不可用"
+                  riskText={`再次点击将立即触发系统升级任务，目标版本为 v${latestVersion}。执行期间可能影响当前实例可用性。`}
+                  icon={<ArrowUpRight className="w-3.5 h-3.5" />}
+                  loading={upgradeLoading}
+                  disabled={upgradeLoading || readOnly || !allowMutations}
+                  onConfirm={handleGatewayUpgrade}
+                />
               </>
             )}
             {upgradeFeedback && (
@@ -287,7 +552,7 @@ export default function Dashboard() {
           icon={Bot}
           label="Agent 数量"
           value={`${agents.length}`}
-          sub={agents.length > 0 ? `默认: ${agents.find((a: any) => a.isDefault)?.agentId ?? '-'}` : '无 Agent'}
+          sub={agents.length > 0 ? `默认: ${dashboardAgentId(defaultAgent ?? {}) || '-'}` : '无 Agent'}
           color="bg-primary/10 text-primary"
         />
         <StatCard
@@ -301,7 +566,7 @@ export default function Dashboard() {
           icon={Activity}
           label="会话数"
           value={`${sessionCount}`}
-          sub={sessions?.recent?.[0] ? `最近: ${sessions.recent[0].key.split(':').pop()}` : ''}
+          sub={dashboardSessions.recent[0] ? `最近: ${dashboardSessions.recent[0].key.split(':').pop()}` : ''}
           color="bg-amber-500/10 text-amber-600"
         />
         <StatCard
@@ -312,6 +577,194 @@ export default function Dashboard() {
           color={connected ? "bg-emerald-500/10 text-emerald-600" : "bg-rose-500/10 text-rose-600"}
         />
       </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base flex items-center gap-2">
+              <Bot className="w-4 h-4" /> 代理运行分布
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-lg border bg-emerald-500/5 p-4">
+                <p className="text-xs text-muted-foreground">工作中</p>
+                <p className="text-2xl font-bold mt-1">{agentStatusSummary.working}</p>
+                <p className="text-xs text-muted-foreground mt-1">含运行中会话或已启用心跳</p>
+              </div>
+              <div className="rounded-lg border bg-muted/30 p-4">
+                <p className="text-xs text-muted-foreground">空闲</p>
+                <p className="text-2xl font-bold mt-1">{agentStatusSummary.idle}</p>
+                <p className="text-xs text-muted-foreground mt-1">当前无活跃运行迹象</p>
+              </div>
+              <div className="rounded-lg border bg-rose-500/5 p-4">
+                <p className="text-xs text-muted-foreground">异常</p>
+                <p className="text-2xl font-bold mt-1">{agentStatusSummary.error}</p>
+                <p className="text-xs text-muted-foreground mt-1">最近会话中出现错误</p>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <p className="text-[11px] text-muted-foreground">
+                统计口径与 `Agent 矩阵` 保持一致，优先依据最近会话状态与心跳配置推断。
+              </p>
+              <Link to="/agents">
+                <Button variant="outline" size="sm">
+                  打开 Agent 矩阵 <ArrowUpRight className="w-3 h-3 ml-1" />
+                </Button>
+              </Link>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4" /> 待处理事项
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-lg border bg-rose-500/5 p-4">
+                <p className="text-xs text-muted-foreground">待审批</p>
+                <p className="text-2xl font-bold mt-1">{pendingItems.approvals}</p>
+                <p className="text-xs text-muted-foreground mt-1">任务看板本地草稿中的人工介入待确认</p>
+              </div>
+              <div className="rounded-lg border bg-amber-500/5 p-4">
+                <p className="text-xs text-muted-foreground">已挂起</p>
+                <p className="text-2xl font-bold mt-1">{pendingItems.blocked}</p>
+                <p className="text-xs text-muted-foreground mt-1">等待人工续办或决策</p>
+              </div>
+              <div className="rounded-lg border bg-rose-500/5 p-4">
+                <p className="text-xs text-muted-foreground">异常会话</p>
+                <p className="text-2xl font-bold mt-1">{pendingItems.errorSessions.length}</p>
+                <p className="text-xs text-muted-foreground mt-1">最近会话状态为 error/failed</p>
+              </div>
+              <div className="rounded-lg border bg-violet-500/5 p-4">
+                <p className="text-xs text-muted-foreground">长时运行</p>
+                <p className="text-2xl font-bold mt-1">{pendingItems.longRunningSessions.length}</p>
+                <p className="text-xs text-muted-foreground mt-1">运行超过 30 分钟</p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {[
+                pendingItems.approvals > 0 ? `有 ${pendingItems.approvals} 条人工介入待审批，建议优先在任务看板中收口。` : '',
+                pendingItems.blocked > 0 ? `有 ${pendingItems.blocked} 条已挂起事项，可能需要继续派发或人工决策。` : '',
+                pendingItems.errorSessions.length > 0 ? `最近检测到 ${pendingItems.errorSessions.length} 条异常会话，建议进入协作追踪排查上下文。` : '',
+                pendingItems.longRunningSessions.length > 0 ? `有 ${pendingItems.longRunningSessions.length} 条会话长时间运行，建议检查是否阻塞。` : '',
+              ]
+                .filter(Boolean)
+                .map((text) => (
+                  <div key={text} className="rounded-lg border border-dashed bg-muted/20 px-3 py-2 text-sm text-muted-foreground">
+                    {text}
+                  </div>
+                ))}
+              {pendingItems.approvals === 0 &&
+              pendingItems.blocked === 0 &&
+              pendingItems.errorSessions.length === 0 &&
+              pendingItems.longRunningSessions.length === 0 ? (
+                <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-6 text-center text-sm text-muted-foreground">
+                  当前没有需要立即处理的待办项
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <p className="text-[11px] text-muted-foreground">
+                首页优先显示需要人立即介入的事项；其中人工介入记录当前仍来自任务看板本地草稿，详细处理入口在任务看板与协作追踪。
+              </p>
+              <div className="flex gap-2 flex-wrap">
+                <Link to="/tasks">
+                  <Button variant="outline" size="sm">
+                    打开任务看板
+                  </Button>
+                </Link>
+                <Link to="/collaboration?tab=timeline">
+                  <Button variant="outline" size="sm">
+                    打开协作追踪
+                  </Button>
+                </Link>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-base flex items-center gap-2">
+            <Power className="w-4 h-4" /> 控制中心快捷操作
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {controlActionsLoading ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              正在加载当前实例支持的控制动作…
+            </div>
+          ) : controlActions.length === 0 ? (
+            <div className="rounded-lg border border-dashed bg-muted/30 py-6 text-center text-sm text-muted-foreground">
+              当前未识别到可展示的控制动作
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {controlActions.map((action) => (
+                <div key={action.key} className="rounded-lg border p-4 space-y-3 bg-card">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="text-sm font-medium">{action.label}</p>
+                    <Badge variant={action.available ? 'success' : 'secondary'} className="text-[10px]">
+                      {action.available ? '可执行' : '不可执行'}
+                    </Badge>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">{action.description}</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    {action.matchedMethod ? `当前方法：${action.matchedMethod}` : action.reason}
+                  </p>
+                  <HighRiskActionButton
+                    size="sm"
+                    variant={action.available ? 'default' : 'outline'}
+                    className="w-full"
+                    idleLabel="执行"
+                    confirmLabel={action.key === 'doctor' ? '确认诊断' : '确认执行'}
+                    busyLabel="执行中…"
+                    riskLabel={action.key === 'doctor' ? '运行态诊断' : '影响运行态'}
+                    riskMeta={action.key === 'doctor' ? '将刷新当前实例状态' : '可能改变当前实例行为'}
+                    riskText={action.key === 'doctor'
+                      ? '再次点击将立即触发系统诊断动作，并刷新当前实例状态。'
+                      : `再次点击将执行「${action.label}」，可能影响当前实例运行状态。`}
+                    icon={action.key === 'doctor' ? <Stethoscope className="w-4 h-4" /> : <Power className="w-4 h-4" />}
+                    loading={controlActionBusy === action.key}
+                    disabled={!action.available || controlActionBusy != null || readOnly || !allowMutations}
+                    onConfirm={() => handleControlAction(action.key)}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <p className="text-[11px] text-muted-foreground">
+              动作能力取决于当前 Gateway 暴露的方法；未暴露的控制项会自动禁用。
+            </p>
+            <Link to="/settings">
+              <Button variant="outline" size="sm">
+                查看诊断详情 <ArrowUpRight className="w-3 h-3 ml-1" />
+              </Button>
+            </Link>
+          </div>
+          {controlActionFeedback ? (
+            <div
+              className={cn(
+                'rounded-lg border px-3 py-2 text-sm',
+                controlActionFeedback.type === 'success'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+              )}
+            >
+              {controlActionFeedback.text}
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader className="pb-2">
@@ -350,6 +803,96 @@ export default function Dashboard() {
                 <p className="text-xs text-muted-foreground mt-1">今日已调用模型</p>
               </div>
             </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <CardTitle className="text-base flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4" /> 人工介入摘要
+            </CardTitle>
+            <Badge variant="secondary" className="text-[10px]">来自任务看板本地草稿</Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {interventionCounts.all === 0 ? (
+            <div className="rounded-lg border border-dashed bg-muted/30 py-8 text-center text-sm text-muted-foreground">
+              当前还没有人工介入记录（本地草稿）
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="rounded-lg border bg-muted/30 p-4">
+                  <p className="text-xs text-muted-foreground">介入总数</p>
+                  <p className="text-2xl font-bold mt-1">{interventionCounts.all}</p>
+                </div>
+                <div className="rounded-lg border bg-rose-500/5 p-4">
+                  <p className="text-xs text-muted-foreground">待审批</p>
+                  <p className="text-2xl font-bold mt-1">{interventionCounts.pending}</p>
+                </div>
+                <div className="rounded-lg border bg-amber-500/5 p-4">
+                  <p className="text-xs text-muted-foreground">已挂起</p>
+                  <p className="text-2xl font-bold mt-1">{interventionCounts.onHold}</p>
+                </div>
+                <div className="rounded-lg border bg-emerald-500/5 p-4">
+                  <p className="text-xs text-muted-foreground">已批准</p>
+                  <p className="text-2xl font-bold mt-1">{interventionCounts.approved}</p>
+                </div>
+                <div className="rounded-lg border bg-violet-500/5 p-4">
+                  <p className="text-xs text-muted-foreground">已续办</p>
+                  <p className="text-2xl font-bold mt-1">{interventionCounts.followup}</p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <p className="text-sm font-medium">最近介入动态</p>
+                  <Link to="/tasks">
+                    <Button variant="outline" size="sm">
+                      打开任务看板 <ArrowUpRight className="w-3 h-3 ml-1" />
+                    </Button>
+                  </Link>
+                </div>
+                {recentInterventionActivities.length === 0 ? (
+                  <div className="rounded-lg border border-dashed bg-background/70 py-6 text-center text-sm text-muted-foreground">
+                    最近暂无新的介入动态
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {recentInterventionActivities.map((item) => {
+                      const targetSessionKey = item.followupSessionKey ?? item.sessionKey
+                      const params = new URLSearchParams()
+                      params.set('tab', 'timeline')
+                      params.set('sessionKey', targetSessionKey)
+                      params.set('highlightSession', targetSessionKey)
+                      return (
+                        <div key={item.id} className="rounded-lg border bg-card px-3 py-3">
+                          <div className="flex items-start justify-between gap-3 flex-wrap">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <p className="text-sm font-medium truncate">{item.title}</p>
+                                <Badge variant="secondary" className="text-[10px]">
+                                  {item.kind === 'status' ? '状态更新' : item.kind === 'sync' ? '写回会话' : '续办任务'}
+                                </Badge>
+                              </div>
+                              <p className="text-[11px] text-muted-foreground mt-1 break-all">{item.summary}</p>
+                              <p className="text-[11px] text-muted-foreground mt-1">{new Date(item.changedAt).toLocaleString('zh-CN')}</p>
+                            </div>
+                            <Link to={`/collaboration?${params.toString()}`}>
+                              <Button variant="outline" size="sm">
+                                协作页查看
+                              </Button>
+                            </Link>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </CardContent>
       </Card>
@@ -402,13 +945,40 @@ export default function Dashboard() {
         {/* System resources */}
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-base flex items-center gap-2">
-              <Cpu className="w-4 h-4" /> 系统资源
-            </CardTitle>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <CardTitle className="text-base flex items-center gap-2">
+                <Cpu className="w-4 h-4" /> 系统资源
+              </CardTitle>
+              {res ? (
+                <Badge variant={res.source === 'panel-local' ? 'secondary' : 'success'}>
+                  来源：{res.sourceLabel}
+                </Badge>
+              ) : null}
+            </div>
           </CardHeader>
           <CardContent className="space-y-5">
             {res ? (
               <>
+                <div className="rounded-lg border border-dashed bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                  当前来源主机：{res.sourceHost}
+                  {res.sameHostDeployment
+                    ? '。当前控制面板与 OpenClaw 在同一台机器，因此这里显示的就是目标宿主机资源。'
+                    : res.source === 'panel-local'
+                    ? '。当前为分机部署场景，当前版本只保证识别目标 OpenClaw 主机；这里继续展示控制面板后端所在机器资源。'
+                    : '。当前显示的是 OpenClaw 宿主机资源。'}
+                </div>
+                <div className="rounded-lg border border-dashed bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+                  {res.targetLabel}
+                  {res.targetPlatform ? ` · ${res.targetPlatform}` : ''}
+                </div>
+                <div className="rounded-lg border border-dashed bg-amber-500/5 px-3 py-2 text-xs text-muted-foreground">
+                  {res.remoteMetricsHint}
+                </div>
+                <div className="rounded-lg border border-dashed bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
+                  节点链路：{res.nodeTransportAvailable ? '已具备 node 调用能力' : '当前实例未开放 node 调用能力'}
+                  {` · 在线 node 数：${res.connectedNodeCount}`}
+                  {res.nodeCountSource === 'node.list' ? '（来自 node.list）' : '（来自 presence）'}
+                </div>
                 <ResourceGauge
                   label="CPU 使用率"
                   value={res.cpuUsage}
@@ -459,7 +1029,7 @@ export default function Dashboard() {
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {agents.map((agent: any) => (
                 <div
-                  key={agent.agentId}
+                  key={dashboardAgentId(agent) || JSON.stringify(agent)}
                   className="flex items-center gap-3 p-3 rounded-lg border bg-background hover:bg-accent/50 transition-colors"
                 >
                   <div className={cn(
@@ -468,7 +1038,7 @@ export default function Dashboard() {
                   )} />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="font-medium text-sm">{agent.agentId}</span>
+                      <span className="font-medium text-sm">{dashboardAgentId(agent) || 'unknown'}</span>
                       {agent.isDefault && <Badge variant="default" className="text-[10px] px-1.5 py-0">默认</Badge>}
                     </div>
                     <p className="text-xs text-muted-foreground mt-0.5">
@@ -492,7 +1062,7 @@ export default function Dashboard() {
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {presence.map((p: any, i: number) => (
-                <div key={i} className="p-3 rounded-lg border text-sm">
+                <div key={`${p.host ?? 'host'}-${p.ip ?? 'ip'}-${p.mode ?? i}`} className="p-3 rounded-lg border text-sm">
                   <div className="flex items-center gap-2 mb-1">
                     <span className="font-medium">{p.host}</span>
                     <Badge variant="secondary" className="text-[10px]">{p.mode}</Badge>

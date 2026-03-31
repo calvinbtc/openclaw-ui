@@ -25,6 +25,10 @@ export function clearLocalDraft(key: string) {
   window.localStorage.removeItem(key)
 }
 
+export function buildTimestampedJsonFilename(prefix: string, now = new Date()) {
+  return `${prefix}-${now.toISOString().replace(/[:.]/g, '-')}.json`
+}
+
 export function downloadJsonFile(filename: string, payload: unknown) {
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json;charset=utf-8',
@@ -35,6 +39,10 @@ export function downloadJsonFile(filename: string, payload: unknown) {
   link.download = filename
   link.click()
   URL.revokeObjectURL(url)
+}
+
+export function downloadDraftBackup(prefix: string, payload: unknown) {
+  downloadJsonFile(buildTimestampedJsonFilename(prefix), payload)
 }
 
 export function pickJsonFile(): Promise<unknown> {

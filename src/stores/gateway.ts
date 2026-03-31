@@ -7,6 +7,8 @@
 import { create } from 'zustand'
 import { api } from '@/lib/api'
 import { wsClient } from '@/lib/ws'
+import { usePanelAuditStore } from '@/stores/panel-audit'
+import { usePanelInterventionsStore } from '@/stores/panel-interventions'
 
 interface GatewayState {
   connected: boolean
@@ -25,6 +27,19 @@ interface GatewayState {
     memoryTotal: number
     diskUsage: number
     diskTotal: number
+    source: 'panel-local' | 'shared-host'
+    sourceLabel: string
+    sourceHost: string
+    targetHost: string | null
+    targetIp: string | null
+    targetPlatform: string | null
+    targetLabel: string
+    sameHostDeployment: boolean
+    remoteMetricsAvailable: boolean
+    remoteMetricsHint: string
+    nodeTransportAvailable: boolean
+    connectedNodeCount: number
+    nodeCountSource: 'presence' | 'node.list'
   } | null
   updateAvailable: { currentVersion: string; latestVersion: string } | null
   presence: any[]
@@ -35,6 +50,54 @@ interface GatewayState {
 
   init: () => void
   refresh: () => Promise<void>
+}
+
+function normalizeGatewayAgents(raw: unknown, defaultAgentId?: string | null): any[] {
+  if (!Array.isArray(raw)) return []
+  const deduped = new Map<string, any>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const agent = item as Record<string, unknown>
+    const agentId =
+      (typeof agent.agentId === 'string' && agent.agentId.trim()) ||
+      (typeof agent.id === 'string' && agent.id.trim()) ||
+      ''
+    if (!agentId) continue
+    deduped.set(agentId, {
+      ...agent,
+      agentId,
+      id: agentId,
+      isDefault: agentId === defaultAgentId || agent.isDefault === true,
+      displayName:
+        (typeof agent.displayName === 'string' && agent.displayName.trim()) ||
+        (typeof agent.name === 'string' && agent.name.trim()) ||
+        (typeof agent.label === 'string' && agent.label.trim()) ||
+        agentId,
+    })
+  }
+  return [...deduped.values()]
+}
+
+function mergeGatewayAgents(current: unknown, incoming: unknown, defaultAgentId?: string | null): any[] {
+  const base = normalizeGatewayAgents(current, defaultAgentId)
+  const next = normalizeGatewayAgents(incoming, defaultAgentId)
+  if (base.length === 0) return next
+  if (next.length === 0) return base
+
+  const merged = new Map<string, any>()
+  for (const agent of base) {
+    merged.set(agent.agentId, agent)
+  }
+  for (const agent of next) {
+    merged.set(agent.agentId, {
+      ...(merged.get(agent.agentId) ?? {}),
+      ...agent,
+      agentId: agent.agentId,
+      id: agent.agentId,
+      isDefault: agent.agentId === defaultAgentId || agent.isDefault === true,
+    })
+  }
+  return [...merged.values()]
 }
 
 export const useGatewayStore = create<GatewayState>((set, get) => ({
@@ -100,6 +163,31 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
       set({ pairingStatus: 'pending' })
     })
 
+    wsClient.on('panel-event', (msg: any) => {
+      if (msg?.event === 'intervention.updated') {
+        void usePanelInterventionsStore.getState().hydrate()
+        return
+      }
+      if (msg?.event !== 'panel.audit') return
+      const p = msg?.payload
+      if (!p || typeof p !== 'object') return
+      const scope = p.scope
+      if (scope !== 'usage' && scope !== 'persona') return
+      const level = p.level
+      if (level !== 'info' && level !== 'warning' && level !== 'danger') return
+      const title = typeof p.title === 'string' ? p.title : '面板审计'
+      const detail = typeof p.detail === 'string' ? p.detail : ''
+      const code = typeof p.code === 'string' && p.code ? p.code : undefined
+      usePanelAuditStore.getState().record({
+        ts: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+        scope,
+        level,
+        title,
+        detail,
+        code,
+      })
+    })
+
     get().refresh()
   },
 
@@ -133,7 +221,11 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
           updates.presence = g.data.presence ?? []
           if (g.data.health) {
             const h = g.data.health
-            updates.agents = Array.isArray(h.agents) ? h.agents : []
+            const defaultAgentId =
+              (typeof h.defaultId === 'string' && h.defaultId.trim()) ||
+              (typeof h.mainKey === 'string' && h.mainKey.trim()) ||
+              null
+            updates.agents = normalizeGatewayAgents(h.agents, defaultAgentId)
             updates.channels = h.channels ?? {}
             updates.channelOrder = h.channelOrder ?? []
             updates.channelLabels = h.channelLabels ?? {}
@@ -146,8 +238,13 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
         const a = (agents.value as any)
         if (a.data) {
           const list = a.data.agents ?? (Array.isArray(a.data) ? a.data : [])
-          if (Array.isArray(list) && list.length > 0) {
-            updates.agents = list
+          const defaultAgentId =
+            (typeof a.data.defaultId === 'string' && a.data.defaultId.trim()) ||
+            (typeof a.data.mainKey === 'string' && a.data.mainKey.trim()) ||
+            null
+          const normalized = normalizeGatewayAgents(list, defaultAgentId)
+          if (normalized.length > 0) {
+            updates.agents = normalized
           }
         }
       }
@@ -185,12 +282,15 @@ function applySnapshot(set: any, snapshot: any) {
 
 function applyHealth(set: any, health: any) {
   if (!health) return
-  const agents = health.agents ?? []
-  set({
-    agents: Array.isArray(agents) ? agents : [],
+  const defaultAgentId =
+    (typeof health.defaultId === 'string' && health.defaultId.trim()) ||
+    (typeof health.mainKey === 'string' && health.mainKey.trim()) ||
+    null
+  set((state: GatewayState) => ({
+    agents: mergeGatewayAgents(state.agents, health.agents, defaultAgentId),
     channels: health.channels ?? {},
     channelOrder: health.channelOrder ?? [],
     channelLabels: health.channelLabels ?? {},
     sessions: health.sessions ?? null,
-  })
+  }))
 }

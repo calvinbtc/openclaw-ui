@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Puzzle, Plus, Search, Download, Trash2, Settings2, ExternalLink, RefreshCw,
   CheckCircle2, XCircle, AlertCircle, FolderOpen, Code2, Globe, FileText,
@@ -10,12 +10,49 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Progress } from '@/components/ui/progress'
+import { PageStateBanner } from '@/components/PageStateBanner'
+import { PanelAuditStrip } from '@/components/PanelAuditStrip'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { toast } from '@/lib/toast'
+import { usePanelPolicyStore } from '@/stores/panel-policy'
 
 type SkillStatus = 'active' | 'disabled' | 'error' | 'updating'
 type SkillSource = 'bundled' | 'managed' | 'workspace' | 'extra'
+
+type GatewaySkillRow = {
+  name?: string
+  skillKey?: string
+  description?: string
+  version?: string
+  author?: string
+  source?: string
+  bundled?: boolean
+  filePath?: string
+  baseDir?: string
+  emoji?: string
+  homepage?: string
+  always?: boolean
+  disabled?: boolean
+  blockedByAllowlist?: boolean
+  eligible?: boolean
+  requirements?: {
+    bins?: string[]
+    anyBins?: string[]
+    env?: string[]
+    config?: string[]
+    os?: string[]
+  }
+  missing?: {
+    bins?: string[]
+    anyBins?: string[]
+    env?: string[]
+    config?: string[]
+    os?: string[]
+  }
+  configChecks?: Array<Record<string, unknown>>
+  install?: Array<Record<string, unknown>>
+}
 
 interface Skill {
   id: string
@@ -269,6 +306,19 @@ const sourceConfig: Record<SkillSource, { label: string; color: string }> = {
   extra: { label: '扩展目录', color: 'bg-emerald-500/10 text-emerald-600' },
 }
 
+const SKILL_MUTATION_SUPPORT = {
+  toggleEnabled: false,
+  uninstall: false,
+  apiKey: false,
+  agentBinding: false,
+} as const
+
+function formatVersionLabel(version: string): string {
+  const text = version.trim()
+  if (!text || text === '—') return '未标注'
+  return text.startsWith('v') ? text : `v${text}`
+}
+
 async function copyText(text: string, successMessage: string) {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -280,6 +330,151 @@ async function copyText(text: string, successMessage: string) {
     // ignore and fall back to info toast
   }
   toast(text, 'info', 5000)
+}
+
+function isAbsolutePathLike(value: string): boolean {
+  const text = value.trim()
+  return /^[A-Za-z]:[\\/]/.test(text) || /^\/(Users|home|var|opt|etc|private|Volumes)\//.test(text)
+}
+
+function sanitizePathLike(value: string): string {
+  const text = value.trim()
+  if (!isAbsolutePathLike(text)) return value
+  if (/^\/Users\/[^/]+/.test(text)) {
+    return text.replace(/^\/Users\/[^/]+/, '/Users/<redacted>')
+  }
+  if (/^\/home\/[^/]+/.test(text)) {
+    return text.replace(/^\/home\/[^/]+/, '/home/<redacted>')
+  }
+  if (/^[A-Za-z]:\\Users\\[^\\]+/i.test(text)) {
+    return text.replace(/^[A-Za-z]:\\Users\\[^\\]+/i, 'C:\\Users\\<redacted>')
+  }
+  return '<redacted-absolute-path>'
+}
+
+function sanitizeGatewaySkillsPayload(input: unknown): unknown {
+  if (typeof input === 'string') return sanitizePathLike(input)
+  if (Array.isArray(input)) return input.map((item) => sanitizeGatewaySkillsPayload(item))
+  if (!input || typeof input !== 'object') return input
+
+  const output: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    output[key] = sanitizeGatewaySkillsPayload(value)
+  }
+  return output
+}
+
+function toArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : []
+}
+
+function humanizeSkillName(name: string): string {
+  return name
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
+function resolveGatewaySkillSource(source: string | undefined, bundled: boolean | undefined): SkillSource {
+  if (bundled || source?.includes('bundled')) return 'bundled'
+  if (source?.includes('workspace')) return 'workspace'
+  if (source?.includes('managed')) return 'managed'
+  return 'extra'
+}
+
+function hasFailedConfigChecks(configChecks: unknown): boolean {
+  if (!Array.isArray(configChecks)) return false
+  return configChecks.some((item) => item && typeof item === 'object' && 'ok' in item && (item as { ok?: unknown }).ok === false)
+}
+
+function hasMissingRequirements(missing: GatewaySkillRow['missing']): boolean {
+  if (!missing) return false
+  return [
+    ...(missing.bins ?? []),
+    ...(missing.anyBins ?? []),
+    ...(missing.env ?? []),
+    ...(missing.config ?? []),
+    ...(missing.os ?? []),
+  ].length > 0
+}
+
+function extractGatewaySkillRows(payload: unknown): GatewaySkillRow[] {
+  if (!payload || typeof payload !== 'object') return []
+  const root = payload as Record<string, unknown>
+  const list = Array.isArray(root.skills)
+    ? root.skills
+    : Array.isArray(root.items)
+      ? root.items
+      : []
+  return list.filter((item): item is GatewaySkillRow => item != null && typeof item === 'object')
+}
+
+function gatewaySkillToCard(row: GatewaySkillRow): Skill {
+  const name = (row.skillKey || row.name || 'unknown').trim()
+  const source = resolveGatewaySkillSource(row.source, row.bundled)
+  const envRequirements = toArray(row.requirements?.env)
+  const sensitiveEnv = envRequirements.filter((item) => /key|token|secret/i.test(item))
+  const missingEnv = new Set(toArray(row.missing?.env))
+  const requiresApiKey = sensitiveEnv.length > 0
+  const apiKeyConfigured = !requiresApiKey || sensitiveEnv.every((item) => !missingEnv.has(item))
+  const status: SkillStatus =
+    row.disabled === true
+      ? 'disabled'
+      : row.blockedByAllowlist === true || hasMissingRequirements(row.missing) || hasFailedConfigChecks(row.configChecks)
+        ? 'error'
+        : 'active'
+
+  const baseTags = [
+    sourceConfig[source].label,
+    ...(row.always ? ['always'] : []),
+    ...(row.blockedByAllowlist ? ['allowlist'] : []),
+    ...toArray(row.requirements?.bins).slice(0, 2),
+    ...sensitiveEnv.slice(0, 2),
+  ]
+
+  return {
+    id: `gateway-${name}`,
+    name,
+    displayName: humanizeSkillName(name),
+    description: row.description?.trim() || '暂无描述',
+    version: row.version?.trim() || '—',
+    author: row.author?.trim() || sourceConfig[source].label,
+    status,
+    source,
+    location: sanitizePathLike(row.baseDir || row.filePath || '—'),
+    category:
+      source === 'bundled'
+        ? '内置技能'
+        : source === 'managed'
+          ? '已安装技能'
+          : source === 'workspace'
+            ? '工作区技能'
+            : '扩展目录技能',
+    icon: row.emoji?.trim() || '🧩',
+    requiresApiKey,
+    apiKeyConfigured,
+    apiKeyEnvVar: sensitiveEnv[0],
+    enabledAgents: [],
+    usageCount24h: 0,
+    tags: Array.from(new Set(baseTags.filter(Boolean))),
+  }
+}
+
+function collectPathEntries(input: unknown, prefix = ''): Array<{ key: string; value: string }> {
+  if (!input || typeof input !== 'object') return []
+  const entries: Array<{ key: string; value: string }> = []
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    const nextKey = prefix ? `${prefix}.${key}` : key
+    if (typeof value === 'string' && isAbsolutePathLike(value)) {
+      entries.push({ key: nextKey, value: sanitizePathLike(value) })
+      continue
+    }
+    if (value && typeof value === 'object') {
+      entries.push(...collectPathEntries(value, nextKey))
+    }
+  }
+  return entries
 }
 
 function SkillCard({ skill, onSelect }: { skill: Skill; onSelect: (s: Skill) => void }) {
@@ -296,12 +491,12 @@ function SkillCard({ skill, onSelect }: { skill: Skill; onSelect: (s: Skill) => 
       onClick={() => onSelect(skill)}
     >
       <CardContent className="p-4">
-        <div className="flex items-start justify-between mb-3">
-          <div className="flex items-center gap-3">
+        <div className="flex items-start justify-between gap-3 mb-3">
+          <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-muted flex items-center justify-center text-lg">{skill.icon}</div>
-            <div>
-              <h3 className="font-semibold text-sm">{skill.displayName}</h3>
-              <p className="text-[11px] text-muted-foreground font-mono">{skill.name}</p>
+            <div className="min-w-0">
+              <h3 className="font-semibold text-sm break-all">{skill.displayName}</h3>
+              <p className="text-[11px] text-muted-foreground font-mono break-all">{skill.name}</p>
             </div>
           </div>
           <ChevronRight className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity mt-1" />
@@ -325,8 +520,8 @@ function SkillCard({ skill, onSelect }: { skill: Skill; onSelect: (s: Skill) => 
           </div>
         )}
 
-        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span>Agent: {skill.enabledAgents.length > 0 ? skill.enabledAgents.slice(0, 2).join('、') : '未绑定'}{skill.enabledAgents.length > 2 ? ` +${skill.enabledAgents.length - 2}` : ''}</span>
+        <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-muted-foreground">
+          <span className="break-all">Agent: {skill.enabledAgents.length > 0 ? skill.enabledAgents.slice(0, 2).join('、') : '未绑定'}{skill.enabledAgents.length > 2 ? ` +${skill.enabledAgents.length - 2}` : ''}</span>
           <span>24h: {skill.usageCount24h} 次</span>
         </div>
       </CardContent>
@@ -338,10 +533,12 @@ function MarketplaceCard({
   skill,
   installing,
   onInstall,
+  mutationBlocked,
 }: {
   skill: MarketplaceSkill
   installing: boolean
   onInstall: (skill: MarketplaceSkill) => void
+  mutationBlocked: boolean
 }) {
   return (
     <Card className="hover:shadow-md transition-all">
@@ -349,11 +546,11 @@ function MarketplaceCard({
         <div className="flex items-start gap-3 mb-3">
           <div className="w-10 h-10 rounded-xl bg-muted flex items-center justify-center text-lg shrink-0">{skill.icon}</div>
           <div className="flex-1 min-w-0">
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-sm">{skill.displayName}</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-sm break-all">{skill.displayName}</h3>
               <Badge variant="outline" className="text-[10px] shrink-0">v{skill.version}</Badge>
             </div>
-            <p className="text-[11px] text-muted-foreground font-mono">{skill.name}</p>
+            <p className="text-[11px] text-muted-foreground font-mono break-all">{skill.name}</p>
           </div>
         </div>
 
@@ -365,16 +562,16 @@ function MarketplaceCard({
           ))}
         </div>
 
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-3 text-[11px] text-muted-foreground flex-wrap">
             <span className="flex items-center gap-1"><Star className="w-3 h-3 text-amber-500" />{skill.stars}</span>
             <span className="flex items-center gap-1"><Download className="w-3 h-3" />{skill.downloads}</span>
             <span>{skill.author}</span>
           </div>
           <Button
             size="sm"
-            className="h-7 text-xs"
-            disabled={skill.installed || installing}
+            className="h-7 text-xs w-full sm:w-auto"
+            disabled={skill.installed || installing || mutationBlocked}
             onClick={() => onInstall(skill)}
           >
             <Download className={cn('w-3 h-3 mr-1', installing && 'animate-pulse')} />
@@ -394,6 +591,8 @@ function SkillDetailPanel({
   onUninstall,
   onSaveKey,
   onSaveAgents,
+  mutationBlocked,
+  mutationBlockedText,
 }: {
   skill: Skill
   onClose: () => void
@@ -402,6 +601,8 @@ function SkillDetailPanel({
   onUninstall: (skill: Skill) => void
   onSaveKey: (skill: Skill, apiKeyValue: string) => void
   onSaveAgents: (skill: Skill, agents: string[]) => void
+  mutationBlocked: boolean
+  mutationBlockedText: string
 }) {
   const sc = statusConfig[skill.status]
   const src = sourceConfig[skill.source]
@@ -417,12 +618,12 @@ function SkillDetailPanel({
 
   return (
     <div className="fixed inset-y-0 right-0 w-full max-w-lg bg-card border-l shadow-xl z-50 flex flex-col">
-      <div className="flex items-center justify-between p-4 border-b shrink-0">
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between gap-3 p-4 border-b shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-muted flex items-center justify-center text-lg">{skill.icon}</div>
-          <div>
-            <h2 className="font-bold">{skill.displayName}</h2>
-            <p className="text-xs text-muted-foreground font-mono">{skill.name} v{skill.version}</p>
+          <div className="min-w-0">
+            <h2 className="font-bold truncate">{skill.displayName}</h2>
+            <p className="text-xs text-muted-foreground font-mono break-all">{skill.name} v{skill.version}</p>
           </div>
         </div>
         <Button variant="ghost" size="icon" onClick={onClose}><X className="w-4 h-4" /></Button>
@@ -430,7 +631,7 @@ function SkillDetailPanel({
 
       <div className="flex-1 overflow-y-auto">
         <Tabs defaultValue="info" className="w-full">
-          <TabsList className="w-full justify-start rounded-none border-b bg-transparent px-4 h-auto py-0">
+          <TabsList className="w-full justify-start rounded-none border-b bg-transparent px-4 h-auto py-1 flex-wrap">
             {[
               { v: 'info', l: '基本信息' },
               { v: 'config', l: '配置' },
@@ -444,14 +645,23 @@ function SkillDetailPanel({
           </TabsList>
 
           <TabsContent value="info" className="p-4 space-y-4">
+            {mutationBlocked ? (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                当前限制：{mutationBlockedText}
+              </div>
+            ) : null}
             {/* Enable toggle */}
-            <div className="flex items-center justify-between p-4 rounded-lg border bg-muted/30">
-              <div>
+            <div className="flex items-center justify-between gap-3 flex-wrap p-4 rounded-lg border bg-muted/30">
+              <div className="min-w-0">
                 <p className="text-sm font-semibold">启用 Skill</p>
-                <p className="text-[11px] text-muted-foreground mt-0.5">启用后 Agent 可以调用此 Skill</p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">
+                  {SKILL_MUTATION_SUPPORT.toggleEnabled ? '启用后 Agent 可以调用此 Skill' : '当前版本只展示 Gateway 实时状态，启用/禁用接口尚未接入'}
+                </p>
               </div>
               <button
+                type="button"
                 onClick={() => {
+                  if (!SKILL_MUTATION_SUPPORT.toggleEnabled) return
                   const next = !enabled
                   setEnabled(next)
                   onToggleEnabled(skill, next)
@@ -459,17 +669,19 @@ function SkillDetailPanel({
                 className={cn(
                   'w-12 h-[26px] rounded-full flex items-center transition-colors shrink-0',
                   enabled ? 'bg-emerald-500 justify-end' : 'bg-muted justify-start',
+                  !SKILL_MUTATION_SUPPORT.toggleEnabled && 'opacity-60 cursor-not-allowed',
                 )}
+                disabled={!SKILL_MUTATION_SUPPORT.toggleEnabled}
               >
                 <div className="w-[22px] h-[22px] rounded-full bg-white shadow mx-0.5" />
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {[
                 { l: '状态', v: sc.label },
                 { l: '来源', v: src.label },
-                { l: '版本', v: `v${skill.version}` },
+                { l: '版本', v: formatVersionLabel(skill.version) },
                 { l: '作者', v: skill.author },
                 { l: '分类', v: skill.category },
                 { l: '24h 调用', v: `${skill.usageCount24h} 次` },
@@ -488,14 +700,14 @@ function SkillDetailPanel({
               <p className="text-sm">{skill.description}</p>
             </div>
 
-            <div className="p-3 rounded-lg bg-muted/50">
+              <div className="p-3 rounded-lg bg-muted/50">
               <p className="text-[11px] text-muted-foreground mb-1">安装位置</p>
-              <div className="flex items-center gap-2">
-                <code className="text-xs font-mono bg-background px-2 py-1 rounded flex-1">{skill.location}</code>
+              <div className="flex items-center gap-2 flex-wrap">
+                <code className="text-xs font-mono bg-background px-2 py-1 rounded flex-1 min-w-0 break-all">{skill.location}</code>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7"
+                  className="h-7 w-7 shrink-0"
                   onClick={() => void copyText(skill.location, '路径已复制')}
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
@@ -512,19 +724,31 @@ function SkillDetailPanel({
               </div>
             </div>
 
-            <div className="flex gap-2 pt-2">
-              <Button variant="outline" size="sm" className="text-xs" onClick={() => onCheckUpdate(skill)}>
+            <div className="flex gap-2 pt-2 flex-wrap">
+              <Button variant="outline" size="sm" className="text-xs" onClick={() => onCheckUpdate(skill)} disabled={mutationBlocked}>
                 <RefreshCw className="w-3 h-3 mr-1.5" /> 检查更新
               </Button>
               {skill.source !== 'bundled' && (
-                <Button variant="outline" size="sm" className="text-xs text-destructive" onClick={() => onUninstall(skill)}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs text-destructive"
+                  onClick={() => onUninstall(skill)}
+                  disabled={!SKILL_MUTATION_SUPPORT.uninstall}
+                >
                   <Trash2 className="w-3 h-3 mr-1.5" /> 卸载
                 </Button>
               )}
             </div>
+            {!SKILL_MUTATION_SUPPORT.uninstall && skill.source !== 'bundled' ? (
+              <p className="text-[11px] text-muted-foreground">当前 Gateway 未暴露卸载接口，此处仅保留状态展示。</p>
+            ) : null}
           </TabsContent>
 
           <TabsContent value="config" className="p-4 space-y-4">
+            <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+              当前页已切换为 Gateway 实时 Skill 列表；API Key、参数配置等写操作仍待后端接口支持，当前不再伪保存。
+            </div>
             {skill.requiresApiKey && (
               <div className={cn(
                 'p-4 rounded-lg border',
@@ -553,7 +777,7 @@ function SkillDetailPanel({
                       className="w-full h-9 px-3 rounded-md border bg-background text-sm outline-none focus:ring-2 focus:ring-primary/50 mt-1"
                     />
                   </div>
-                  <Button size="sm" className="text-xs" onClick={() => onSaveKey(skill, apiKeyValue)}>
+                  <Button size="sm" className="text-xs" onClick={() => onSaveKey(skill, apiKeyValue)} disabled={!SKILL_MUTATION_SUPPORT.apiKey}>
                     <Save className="w-3 h-3 mr-1.5" /> 保存 Key
                   </Button>
                 </div>
@@ -562,22 +786,22 @@ function SkillDetailPanel({
 
             <div className="space-y-3">
               <p className="text-sm font-semibold">Skill 参数</p>
-              <div className="flex items-center justify-between p-3 rounded-lg border">
-                <div>
+              <div className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                <div className="min-w-0">
                   <p className="text-sm font-medium">超时时间（秒）</p>
                   <p className="text-[11px] text-muted-foreground">Skill 执行的最大等待时间</p>
                 </div>
                 <input type="number" defaultValue="30" className="w-20 h-8 px-2 rounded-md border bg-background text-sm text-center outline-none" />
               </div>
-              <div className="flex items-center justify-between p-3 rounded-lg border">
-                <div>
+              <div className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                <div className="min-w-0">
                   <p className="text-sm font-medium">重试次数</p>
                   <p className="text-[11px] text-muted-foreground">执行失败时自动重试</p>
                 </div>
                 <input type="number" defaultValue="2" className="w-20 h-8 px-2 rounded-md border bg-background text-sm text-center outline-none" />
               </div>
-              <div className="flex items-center justify-between p-3 rounded-lg border">
-                <div>
+              <div className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                <div className="min-w-0">
                   <p className="text-sm font-medium">并发限制</p>
                   <p className="text-[11px] text-muted-foreground">同时运行此 Skill 的最大数量</p>
                 </div>
@@ -588,30 +812,35 @@ function SkillDetailPanel({
 
           <TabsContent value="agents" className="p-4 space-y-4">
             <p className="text-sm font-semibold">代理权限</p>
-            <p className="text-xs text-muted-foreground">控制哪些 Agent 可以使用此 Skill</p>
+            <p className="text-xs text-muted-foreground">
+              {SKILL_MUTATION_SUPPORT.agentBinding ? '控制哪些 Agent 可以使用此 Skill' : '当前 Gateway 未暴露代理绑定接口，此处仅保留展示'}
+            </p>
 
             <div className="space-y-2">
               {['龙虾主管', '代码工程师', '代码审查员', '测试专员', '文档撰写员', '调研分析师', '运维助手'].map((agent) => {
                 const bound = boundAgents.includes(agent)
                 return (
-                  <div key={agent} className="flex items-center justify-between p-3 rounded-lg border">
-                    <div className="flex items-center gap-2">
+                  <div key={agent} className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                    <div className="flex items-center gap-2 min-w-0">
                       <div className={cn(
                         'w-7 h-7 rounded-lg flex items-center justify-center text-xs',
                         bound ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground',
                       )}>
                         {agent.slice(0, 1)}
                       </div>
-                      <span className="text-sm font-medium">{agent}</span>
+                      <span className="text-sm font-medium break-all">{agent}</span>
                     </div>
                     <button
+                      type="button"
                       onClick={() => setBoundAgents((prev) => (
                         prev.includes(agent) ? prev.filter((item) => item !== agent) : [...prev, agent]
                       ))}
                       className={cn(
                         'w-10 h-[22px] rounded-full flex items-center transition-colors shrink-0',
                         bound ? 'bg-primary justify-end' : 'bg-muted justify-start',
+                        !SKILL_MUTATION_SUPPORT.agentBinding && 'opacity-60 cursor-not-allowed',
                       )}
+                      disabled={!SKILL_MUTATION_SUPPORT.agentBinding}
                     >
                       <div className="w-[18px] h-[18px] rounded-full bg-white shadow mx-0.5" />
                     </button>
@@ -622,7 +851,7 @@ function SkillDetailPanel({
           </TabsContent>
 
           <TabsContent value="usage" className="p-4 space-y-4">
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="p-3 rounded-lg bg-muted/50 text-center">
                 <p className="text-xl font-bold">{skill.usageCount24h}</p>
                 <p className="text-[11px] text-muted-foreground">24h 调用</p>
@@ -647,8 +876,8 @@ function SkillDetailPanel({
                   { time: '13:50', agent: skill.enabledAgents[0] || '未知', result: '成功', duration: '0.5s' },
                   { time: '13:22', agent: skill.enabledAgents[0] || '未知', result: '失败', duration: '30s' },
                 ].map((r, i) => (
-                  <div key={i} className="flex items-center gap-3 p-2.5 rounded-lg border text-xs">
-                    <span className="text-muted-foreground font-mono w-10">{r.time}</span>
+                  <div key={i} className="flex items-center gap-3 flex-wrap p-2.5 rounded-lg border text-xs">
+                    <span className="text-muted-foreground font-mono w-10 shrink-0">{r.time}</span>
                     <Badge variant="secondary" className="text-[10px]">{r.agent}</Badge>
                     <span className={r.result === '成功' ? 'text-emerald-500' : 'text-rose-500'}>{r.result}</span>
                     <span className="text-muted-foreground ml-auto">{r.duration}</span>
@@ -658,7 +887,7 @@ function SkillDetailPanel({
                 )}
               </div>
             </div>
-            <Button size="sm" className="w-full text-xs" onClick={() => onSaveAgents(skill, boundAgents)}>
+            <Button size="sm" className="w-full text-xs" onClick={() => onSaveAgents(skill, boundAgents)} disabled={!SKILL_MUTATION_SUPPORT.agentBinding}>
               <Save className="w-3 h-3 mr-1.5" /> 保存代理权限
             </Button>
           </TabsContent>
@@ -669,7 +898,9 @@ function SkillDetailPanel({
 }
 
 export default function Skills() {
-  const [skills, setSkills] = useState<Skill[]>(mockSkills)
+  const readOnly = usePanelPolicyStore((s) => s.readOnly)
+  const allowMutations = usePanelPolicyStore((s) => s.allowMutations)
+  const [skills, setSkills] = useState<Skill[]>([])
   const [marketplace, setMarketplace] = useState<MarketplaceSkill[]>(mockMarketplace)
   const [selected, setSelected] = useState<Skill | null>(null)
   const [filter, setFilter] = useState<'all' | 'active' | 'disabled' | 'error'>('all')
@@ -679,12 +910,45 @@ export default function Skills() {
   const [gatewaySkills, setGatewaySkills] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [installingSkill, setInstallingSkill] = useState<string | null>(null)
+  const [showGatewayDiagnostics, setShowGatewayDiagnostics] = useState(false)
+  const mutationsBlocked = readOnly || !allowMutations
+  const mutationBlockedText = readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作'
+
+  const applyGatewaySkills = useCallback((payload: unknown) => {
+    const nextSkills = extractGatewaySkillRows(payload).map(gatewaySkillToCard)
+    setSkills(nextSkills)
+    setMarketplace((prev) => prev.map((item) => ({
+      ...item,
+      installed: nextSkills.some((skill) => skill.name === item.name),
+    })))
+    setSelected((prev) => {
+      if (!prev) return prev
+      return nextSkills.find((item) => item.id === prev.id || item.name === prev.name) ?? null
+    })
+  }, [])
+
+  const loadGatewaySkills = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await api.skillsStatus()
+      if (res.ok && res.data) {
+        setGatewaySkills(res.data)
+        applyGatewaySkills(res.data)
+      } else {
+        setGatewaySkills(null)
+        setSkills([])
+      }
+    } catch {
+      setGatewaySkills(null)
+      setSkills([])
+    } finally {
+      setLoading(false)
+    }
+  }, [applyGatewaySkills])
 
   useEffect(() => {
-    api.skillsStatus().then((res) => {
-      if (res.ok && res.data) setGatewaySkills(res.data)
-    }).catch(() => {}).finally(() => setLoading(false))
-  }, [])
+    void loadGatewaySkills()
+  }, [loadGatewaySkills])
 
   const updateSkill = (skillId: string, updater: (skill: Skill) => Skill) => {
     setSkills((prev) => prev.map((item) => (item.id === skillId ? updater(item) : item)))
@@ -708,41 +972,32 @@ export default function Skills() {
   })
 
   const categories = [...new Set(skills.map((s) => s.category))]
+  const sanitizedGatewaySkills = gatewaySkills != null ? sanitizeGatewaySkillsPayload(gatewaySkills) : null
+  const gatewayPathEntries = collectPathEntries(gatewaySkills).slice(0, 8)
+  const gatewaySkillSummary = gatewaySkills && typeof gatewaySkills === 'object'
+    ? {
+        topLevelKeys: Object.keys(gatewaySkills as Record<string, unknown>).length,
+        skillsCount: Array.isArray((gatewaySkills as Record<string, unknown>).skills)
+          ? ((gatewaySkills as Record<string, unknown>).skills as unknown[]).length
+          : Array.isArray((gatewaySkills as Record<string, unknown>).items)
+            ? ((gatewaySkills as Record<string, unknown>).items as unknown[]).length
+            : 0,
+        pathCount: gatewayPathEntries.length,
+      }
+    : null
 
   const handleInstallSkill = async (skill: MarketplaceSkill) => {
+    if (mutationsBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     setInstallingSkill(skill.name)
     try {
       const res = await api.skillsInstall({ name: skill.name })
       if ((res as { ok?: boolean; error?: string }).ok === false) {
         throw new Error((res as { error?: string }).error || '安装失败')
       }
-      setMarketplace((prev) => prev.map((item) => (
-        item.id === skill.id ? { ...item, installed: true } : item
-      )))
-      setSkills((prev) => {
-        if (prev.some((item) => item.name === skill.name)) return prev
-        return [
-          ...prev,
-          {
-            id: `managed-${skill.name}`,
-            name: skill.name,
-            displayName: skill.displayName,
-            description: skill.description,
-            version: skill.version,
-            author: skill.author,
-            status: 'active',
-            source: 'managed',
-            location: `~/.openclaw/skills/${skill.name}`,
-            category: skill.category,
-            icon: skill.icon,
-            requiresApiKey: false,
-            apiKeyConfigured: true,
-            enabledAgents: [],
-            usageCount24h: 0,
-            tags: skill.tags,
-          },
-        ]
-      })
+      await loadGatewaySkills()
       toast(`已安装 ${skill.displayName}`, 'success')
       setTab('installed')
     } catch (e) {
@@ -753,14 +1008,17 @@ export default function Skills() {
   }
 
   const handleToggleEnabled = (skill: Skill, enabled: boolean) => {
-    updateSkill(skill.id, (current) => ({
-      ...current,
-      status: enabled ? 'active' : 'disabled',
-    }))
-    toast(enabled ? `已启用 ${skill.displayName}` : `已禁用 ${skill.displayName}`, 'success')
+    toast(
+      `当前 Gateway 未暴露 ${enabled ? '启用' : '禁用'} Skill 的写接口，暂只展示实时状态`,
+      'info',
+    )
   }
 
   const handleCheckUpdate = async (skill: Skill) => {
+    if (mutationsBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     const previousStatus = skill.status
     updateSkill(skill.id, (current) => ({ ...current, status: 'updating' }))
     try {
@@ -772,6 +1030,7 @@ export default function Skills() {
         ...current,
         status: previousStatus === 'disabled' ? 'disabled' : 'active',
       }))
+      await loadGatewaySkills()
       toast(`${skill.displayName} 已检查更新`, 'success')
     } catch (e) {
       updateSkill(skill.id, (current) => ({ ...current, status: 'error' }))
@@ -780,33 +1039,23 @@ export default function Skills() {
   }
 
   const handleUninstall = (skill: Skill) => {
-    if (skill.source === 'bundled') {
-      toast('内置 Skill 不可卸载', 'info')
-      return
-    }
-    setSkills((prev) => prev.filter((item) => item.id !== skill.id))
-    setMarketplace((prev) => prev.map((item) => (
-      item.name === skill.name ? { ...item, installed: false } : item
-    )))
-    setSelected((prev) => (prev?.id === skill.id ? null : prev))
-    toast(`已卸载 ${skill.displayName}`, 'success')
+    toast(`当前 Gateway 未暴露卸载 ${skill.displayName} 的接口`, 'info')
   }
 
   const handleSaveKey = (skill: Skill, apiKeyValue: string) => {
-    const configured = apiKeyValue.trim().length > 0
-    updateSkill(skill.id, (current) => ({
-      ...current,
-      apiKeyConfigured: configured,
-    }))
-    toast(configured ? `${skill.displayName} 的 Key 已保存` : '请输入有效的 Key', configured ? 'success' : 'error')
+    if (!apiKeyValue.trim()) {
+      toast('请输入有效的 Key', 'error')
+      return
+    }
+    toast(`当前 Gateway 未暴露 ${skill.displayName} 的 API Key 写接口`, 'info')
   }
 
   const handleSaveAgents = (skill: Skill, agents: string[]) => {
-    updateSkill(skill.id, (current) => ({
-      ...current,
-      enabledAgents: agents,
-    }))
-    toast(`已保存 ${skill.displayName} 的代理权限`, 'success')
+    if (agents.length === 0) {
+      toast('当前仅支持展示真实状态，代理绑定接口尚未接入', 'info')
+      return
+    }
+    toast(`当前 Gateway 未暴露 ${skill.displayName} 的代理绑定写接口`, 'info')
   }
 
   return (
@@ -815,12 +1064,15 @@ export default function Skills() {
         <div>
           <h1 className="text-2xl font-bold">Skills 管理</h1>
           <p className="text-sm text-muted-foreground mt-1">管理、配置和安装 OpenClaw Skills 扩展能力</p>
+          {mutationsBlocked ? (
+            <p className="text-sm text-muted-foreground mt-1">当前限制：{mutationBlockedText}</p>
+          ) : null}
         </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => void copyText('~/.openclaw/skills', 'Skills 目录路径已复制')}>
+        <div className="flex gap-2 flex-wrap w-full sm:w-auto">
+          <Button variant="outline" size="sm" className="w-full sm:w-auto" onClick={() => void copyText('~/.openclaw/skills', 'Skills 目录路径已复制')}>
             <FolderOpen className="w-4 h-4 mr-2" /> 打开 Skills 目录
           </Button>
-          <Button size="sm" onClick={() => {
+          <Button size="sm" className="w-full sm:w-auto" onClick={() => {
             setTab('marketplace')
             toast('已切换到 Skill 市场', 'info')
           }}>
@@ -829,8 +1081,13 @@ export default function Skills() {
         </div>
       </div>
 
+      <PanelAuditStrip
+        scope="skills"
+        label="安装 / 更新 Skill 时由后端推送的审计摘要；关闭后仍可在协作页事件流中查看后续推送。"
+      />
+
       {/* Summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <Card>
           <CardContent className="p-4 flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-primary/10 flex items-center justify-center">
@@ -886,18 +1143,93 @@ export default function Skills() {
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Gateway Skills 状态</CardTitle>
-            <CardDescription>来自 Gateway 的原始数据（与下方演示数据并列展示）</CardDescription>
+            <CardDescription>默认展示摘要与脱敏诊断信息；仅在需要排障时再展开完整诊断 JSON</CardDescription>
           </CardHeader>
-          <CardContent>
-            <pre className="text-xs font-mono bg-muted/50 rounded-md p-3 overflow-auto max-h-80 border">
-              {JSON.stringify(gatewaySkills, null, 2)}
-            </pre>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-lg border bg-muted/30 p-4">
+                <p className="text-xs text-muted-foreground">顶层字段</p>
+                <p className="text-2xl font-bold mt-1">{gatewaySkillSummary?.topLevelKeys ?? 0}</p>
+              </div>
+              <div className="rounded-lg border bg-muted/30 p-4">
+                <p className="text-xs text-muted-foreground">识别到的 Skill 条目</p>
+                <p className="text-2xl font-bold mt-1">{gatewaySkillSummary?.skillsCount ?? 0}</p>
+              </div>
+              <div className="rounded-lg border bg-muted/30 p-4">
+                <p className="text-xs text-muted-foreground">已脱敏路径字段</p>
+                <p className="text-2xl font-bold mt-1">{gatewaySkillSummary?.pathCount ?? 0}</p>
+              </div>
+            </div>
+
+            {gatewayPathEntries.length > 0 ? (
+              <div className="rounded-lg border border-dashed bg-muted/20 p-3 space-y-2">
+                <div className="flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-amber-500" />
+                  <p className="text-sm font-medium">路径信息已做脱敏展示</p>
+                </div>
+                <div className="space-y-2">
+                  {gatewayPathEntries.map((entry) => (
+                    <div key={entry.key} className="rounded-md border bg-background/70 px-3 py-2">
+                      <p className="text-[11px] text-muted-foreground font-mono">{entry.key}</p>
+                      <p className="text-xs font-mono break-all mt-1">{entry.value}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed bg-muted/20 p-3 text-sm text-muted-foreground">
+                当前诊断数据中未检测到需要脱敏的宿主机绝对路径。
+              </div>
+            )}
+
+            <div className="flex gap-2 flex-wrap">
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                onClick={() => setShowGatewayDiagnostics((prev) => !prev)}
+              >
+                <Eye className="w-4 h-4 mr-2" />
+                {showGatewayDiagnostics ? '收起诊断 JSON' : '展开诊断 JSON'}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                onClick={() => void copyText(JSON.stringify(sanitizedGatewaySkills, null, 2), '已复制脱敏后的诊断 JSON')}
+              >
+                <Code2 className="w-4 h-4 mr-2" />
+                复制脱敏 JSON
+              </Button>
+            </div>
+
+            {showGatewayDiagnostics ? (
+              <pre className="text-xs font-mono bg-muted/50 rounded-md p-3 overflow-auto max-h-80 border">
+                {JSON.stringify(sanitizedGatewaySkills, null, 2)}
+              </pre>
+            ) : null}
           </CardContent>
         </Card>
       )}
 
+      <PageStateBanner
+        title="Skills 页状态"
+        badges={[
+          { label: '已安装列表远端真实', tone: 'runtime' },
+          { label: '市场列表前端演示', tone: 'mixed' },
+          { label: '部分写接口待后端支持', tone: 'readonly' },
+        ]}
+        description={
+          <>
+            已安装 Skill 列表当前优先展示 Gateway `skills.status` 的真实结果。
+            启用/禁用、卸载、API Key 保存、代理绑定等写操作仍待后端接口支持，当前已改为明确说明，不再伪造本地成功态。
+          </>
+        }
+        currentLimit={mutationsBlocked ? mutationBlockedText : null}
+      />
+
       <Tabs value={tab} onValueChange={setTab} className="space-y-4">
-        <TabsList>
+        <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="installed">已安装 ({skills.length})</TabsTrigger>
           <TabsTrigger value="marketplace">Skill 市场</TabsTrigger>
         </TabsList>
@@ -985,9 +1317,16 @@ export default function Skills() {
                 skill={s}
                 installing={installingSkill === s.name}
                 onInstall={handleInstallSkill}
+                mutationBlocked={mutationsBlocked}
               />
             ))}
           </div>
+          {filteredMarketplace.length === 0 && (
+            <div className="flex flex-col items-center justify-center h-40 text-sm text-muted-foreground gap-2">
+              <PackagePlus className="w-8 h-8" />
+              <span>没有匹配的市场 Skill</span>
+            </div>
+          )}
         </TabsContent>
       </Tabs>
 
@@ -1003,6 +1342,8 @@ export default function Skills() {
             onUninstall={handleUninstall}
             onSaveKey={handleSaveKey}
             onSaveAgents={handleSaveAgents}
+            mutationBlocked={mutationsBlocked}
+            mutationBlockedText={mutationBlockedText}
           />
         </>
       )}

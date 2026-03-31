@@ -7,10 +7,14 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
+import { PanelAuditStrip } from '@/components/PanelAuditStrip'
+import { HighRiskActionButton } from '@/components/HighRiskActionButton'
 import { cn } from '@/lib/utils'
 import { api } from '@/lib/api'
 import { useGatewayStore } from '@/stores/gateway'
 import { useThemeStore } from '@/stores/theme'
+import { useNotificationStore } from '@/stores/notifications'
+import { usePanelPolicyStore } from '@/stores/panel-policy'
 import { toast } from '@/lib/toast'
 
 const REDACTED = '__OPENCLAW_REDACTED__'
@@ -38,6 +42,58 @@ interface HealthApiPayload {
   connected?: boolean
   hasScopes?: boolean
   pairingStatus?: string
+}
+
+interface SystemResourcesPayload {
+  ok?: boolean
+  data?: {
+    source?: 'panel-local' | 'shared-host'
+    sourceLabel?: string
+    sourceHost?: string
+    targetHost?: string | null
+    targetIp?: string | null
+    targetPlatform?: string | null
+    targetLabel?: string
+    sameHostDeployment?: boolean
+    remoteMetricsAvailable?: boolean
+    remoteMetricsHint?: string
+    nodeTransportAvailable?: boolean
+    connectedNodeCount?: number
+    nodeCountSource?: 'presence' | 'node.list'
+  }
+}
+
+interface GatewayCapabilitiesPayload {
+  ok?: boolean
+  data?: {
+    count?: number
+    methods?: string[]
+    resourceLike?: string[]
+  }
+}
+
+interface NodeDiagnosticsPayload {
+  ok?: boolean
+  data?: {
+    supported?: boolean
+    describeSupported?: boolean
+    invokeSupported?: boolean
+    total?: number
+    onlineCount?: number
+    hint?: string
+    nodes?: Array<{
+      nodeId?: string | null
+      label?: string
+      online?: boolean | null
+      status?: string | null
+      mode?: string | null
+      host?: string | null
+      ip?: string | null
+      platform?: string | null
+      keys?: string[]
+      describeKeys?: string[]
+    }>
+  }
 }
 
 /** 远端 Gateway 在 openclaw.json 中的 HTTP 访问地址（推断用，与「本面板连哪台 Gateway」无关） */
@@ -95,9 +151,20 @@ function InputField({
   )
 }
 
-/** 面板本地选项（无 Gateway API，保持原有布局） */
-function LocalToggleField({ label, desc, defaultOn = false }: { label: string; desc?: string; defaultOn?: boolean }) {
-  const [on, setOn] = useState(defaultOn)
+/** 面板本地/服务端策略开关 */
+function LocalToggleField({
+  label,
+  desc,
+  on,
+  onChange,
+  disabled = false,
+}: {
+  label: string
+  desc?: string
+  on: boolean
+  onChange: (next: boolean) => void
+  disabled?: boolean
+}) {
   return (
     <div className="flex items-center justify-between p-3 rounded-lg border">
       <div>
@@ -106,10 +173,12 @@ function LocalToggleField({ label, desc, defaultOn = false }: { label: string; d
       </div>
       <button
         type="button"
-        onClick={() => setOn(!on)}
+        onClick={() => onChange(!on)}
+        disabled={disabled}
         aria-pressed={on}
         className={cn(
           'w-10 h-5.5 rounded-full flex items-center transition-colors',
+          disabled && 'opacity-60 cursor-not-allowed',
           on ? 'bg-primary justify-end' : 'bg-muted justify-start',
         )}
       >
@@ -153,6 +222,38 @@ function ConfigToggleField({
   )
 }
 
+function PreferenceToggleField({
+  label,
+  desc,
+  on,
+  onChange,
+}: {
+  label: string
+  desc?: string
+  on: boolean
+  onChange: (next: boolean) => void
+}) {
+  return (
+    <div className="flex items-center justify-between p-3 rounded-lg border">
+      <div>
+        <p className="text-sm font-medium">{label}</p>
+        {desc && <p className="text-[11px] text-muted-foreground mt-0.5">{desc}</p>}
+      </div>
+      <button
+        type="button"
+        onClick={() => onChange(!on)}
+        aria-pressed={on}
+        className={cn(
+          'w-10 h-5.5 rounded-full flex items-center transition-colors',
+          on ? 'bg-primary justify-end' : 'bg-muted justify-start',
+        )}
+      >
+        <div className="w-4.5 h-4.5 rounded-full bg-white shadow mx-0.5" />
+      </button>
+    </div>
+  )
+}
+
 function pairingLabel(status: string): string {
   if (status === 'approved') return '已通过'
   if (status === 'pending') return '待配对'
@@ -181,6 +282,9 @@ export default function SettingsPage() {
   const [error, setError] = useState<string | null>(null)
   const [configPayload, setConfigPayload] = useState<ConfigApiPayload | null>(null)
   const [healthPayload, setHealthPayload] = useState<HealthApiPayload | null>(null)
+  const [systemResourcesPayload, setSystemResourcesPayload] = useState<SystemResourcesPayload | null>(null)
+  const [gatewayCapabilitiesPayload, setGatewayCapabilitiesPayload] = useState<GatewayCapabilitiesPayload | null>(null)
+  const [nodeDiagnosticsPayload, setNodeDiagnosticsPayload] = useState<NodeDiagnosticsPayload | null>(null)
   const [rechecking, setRechecking] = useState(false)
   const [upgradeLoading, setUpgradeLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -196,14 +300,38 @@ export default function SettingsPage() {
   const [draftPanelUrl, setDraftPanelUrl] = useState('')
   const [savingPanelGw, setSavingPanelGw] = useState(false)
   const { themeMode, setTheme } = useThemeStore()
+  const notificationsEnabled = useNotificationStore((s) => s.enabled)
+  const topbarGateway = useNotificationStore((s) => s.topbarGateway)
+  const topbarPairing = useNotificationStore((s) => s.topbarPairing)
+  const topbarUpdate = useNotificationStore((s) => s.topbarUpdate)
+  const topbarIntervention = useNotificationStore((s) => s.topbarIntervention)
+  const toastSuccessEnabled = useNotificationStore((s) => s.toastSuccess)
+  const toastErrorEnabled = useNotificationStore((s) => s.toastError)
+  const toastInfoEnabled = useNotificationStore((s) => s.toastInfo)
+  const setNotificationPreference = useNotificationStore((s) => s.setPreference)
+  const resetNotificationPreferences = useNotificationStore((s) => s.resetPreferences)
+  const readOnly = usePanelPolicyStore((s) => s.readOnly)
+  const allowMutations = usePanelPolicyStore((s) => s.allowMutations)
+  const policyLoading = usePanelPolicyStore((s) => s.loading)
+  const refreshPanelPolicy = usePanelPolicyStore((s) => s.refreshPolicy)
+  const savePanelPolicy = usePanelPolicyStore((s) => s.savePolicy)
 
   const fetchSettings = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [c, h] = await Promise.all([api.config() as Promise<ConfigApiPayload>, api.health() as Promise<HealthApiPayload>])
+      const [c, h, sr, caps, nodes] = await Promise.all([
+        api.config() as Promise<ConfigApiPayload>,
+        api.health() as Promise<HealthApiPayload>,
+        api.systemResources() as Promise<SystemResourcesPayload>,
+        api.gatewayCapabilities() as Promise<GatewayCapabilitiesPayload>,
+        api.nodeDiagnostics() as Promise<NodeDiagnosticsPayload>,
+      ])
       setConfigPayload(c)
       setHealthPayload(h)
+      setSystemResourcesPayload(sr)
+      setGatewayCapabilitiesPayload(caps)
+      setNodeDiagnosticsPayload(nodes)
       try {
         const pg = await api.panelGatewayGet()
         if (pg.ok && pg.data) {
@@ -213,14 +341,18 @@ export default function SettingsPage() {
       } catch {
         setPanelGw(null)
       }
+      await refreshPanelPolicy()
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败')
       setConfigPayload(null)
       setHealthPayload(null)
+      setSystemResourcesPayload(null)
+      setGatewayCapabilitiesPayload(null)
+      setNodeDiagnosticsPayload(null)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [refreshPanelPolicy])
 
   useEffect(() => {
     void fetchSettings()
@@ -239,6 +371,11 @@ export default function SettingsPage() {
   const healthConnected = healthPayload?.connected ?? connected
   const healthHasScopes = healthPayload?.hasScopes ?? hasScopes
   const healthPairing = healthPayload?.pairingStatus ?? pairingStatus
+  const resourceDiag = systemResourcesPayload?.data
+  const capabilitiesDiag = gatewayCapabilitiesPayload?.data
+  const nodeDiag = nodeDiagnosticsPayload?.data
+  const resourceLikeMethods = capabilitiesDiag?.resourceLike ?? []
+  const onlineNodeCount = nodeDiag?.onlineCount ?? resourceDiag?.connectedNodeCount ?? 0
 
   const currentVersion = updateAvailable?.currentVersion ?? '—'
   const latestVersion = updateAvailable?.latestVersion ?? '—'
@@ -252,8 +389,16 @@ export default function SettingsPage() {
     setRechecking(true)
     setError(null)
     try {
-      const h = await api.health() as HealthApiPayload
+      const [h, sr, caps, nodes] = await Promise.all([
+        api.health() as Promise<HealthApiPayload>,
+        api.systemResources() as Promise<SystemResourcesPayload>,
+        api.gatewayCapabilities() as Promise<GatewayCapabilitiesPayload>,
+        api.nodeDiagnostics() as Promise<NodeDiagnosticsPayload>,
+      ])
       setHealthPayload(h)
+      setSystemResourcesPayload(sr)
+      setGatewayCapabilitiesPayload(caps)
+      setNodeDiagnosticsPayload(nodes)
       try {
         const pg = await api.panelGatewayGet()
         if (pg.ok && pg.data) {
@@ -272,6 +417,10 @@ export default function SettingsPage() {
   }
 
   const handleSavePanelGateway = async () => {
+    if (readOnly || !allowMutations) {
+      toast(readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作', 'error')
+      return
+    }
     setSavingPanelGw(true)
     try {
       const res = (await api.panelGatewaySet(draftPanelUrl.trim())) as {
@@ -298,7 +447,10 @@ export default function SettingsPage() {
   }
 
   const handleClearPanelGateway = async () => {
-    if (!window.confirm('将删除面板本地保存的地址，并按环境变量 OPENCLAW_GATEWAY_URL（或内置默认）重新连接，是否继续？')) return
+    if (readOnly || !allowMutations) {
+      toast(readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作', 'error')
+      return
+    }
     setSavingPanelGw(true)
     try {
       const res = (await api.panelGatewayClear()) as {
@@ -325,6 +477,10 @@ export default function SettingsPage() {
   }
 
   const handleUpgrade = async () => {
+    if (readOnly || !allowMutations) {
+      toast(readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作', 'error')
+      return
+    }
     setUpgradeLoading(true)
     try {
       await api.updateRun()
@@ -351,6 +507,14 @@ export default function SettingsPage() {
           hasScopes: healthHasScopes,
           pairingStatus: healthPairing,
         },
+        systemResources: resourceDiag ?? null,
+        gatewayCapabilities: capabilitiesDiag ?? null,
+        nodeDiagnostics: nodeDiag ?? null,
+        hostResourceReadiness: {
+          ready: hostResourceReady,
+          checks: hostResourceChecks,
+          nextSteps: hostResourceNextSteps,
+        },
         config: parsed ?? null,
         gatewaySnapshot: (snapshot as { data?: unknown }).data ?? null,
       }
@@ -370,6 +534,18 @@ export default function SettingsPage() {
       window.localStorage.setItem('openclaw-ui-language', next)
     }
     toast(next === 'zh-CN' ? '已切换为简体中文' : '已切换为 English', 'success')
+  }
+
+  const handlePanelPolicyChange = async (patch: Partial<{ readOnly: boolean; allowMutations: boolean }>) => {
+    try {
+      await savePanelPolicy({
+        readOnly: patch.readOnly ?? readOnly,
+        allowMutations: patch.allowMutations ?? allowMutations,
+      })
+      toast('面板操作策略已保存', 'success')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '保存失败', 'error')
+    }
   }
 
   const connectionChecks: {
@@ -395,6 +571,48 @@ export default function SettingsPage() {
   ]
 
   const securityGood = authMode && authMode !== 'none' && !deviceAuthDisabled
+  const hostResourceChecks: {
+    name: string
+    status: 'ok' | 'partial' | 'missing'
+    detail: string
+  }[] = [
+    {
+      name: '部署关系',
+      status: resourceDiag?.sameHostDeployment ? 'ok' : 'partial',
+      detail: resourceDiag?.sameHostDeployment
+        ? '控制面板后端与 OpenClaw 在同一台宿主机'
+        : '当前更像是控制面板与 OpenClaw 分机部署',
+    },
+    {
+      name: '目标 OpenClaw 主机识别',
+      status: resourceDiag?.targetHost ? 'ok' : 'missing',
+      detail: resourceDiag?.targetHost
+        ? `${resourceDiag.targetHost}${resourceDiag.targetIp ? ` (${resourceDiag.targetIp})` : ''}`
+        : '尚未从 Gateway presence 中识别到目标主机',
+    },
+    {
+      name: '同机资源可用性',
+      status: resourceDiag?.sameHostDeployment ? 'ok' : 'partial',
+      detail: resourceDiag?.sameHostDeployment
+        ? '当前可直接把本地采集结果视为 OpenClaw 宿主机资源'
+        : '当前为分机部署场景，产品不把异机宿主机资源作为当前版本承诺能力',
+    },
+    {
+      name: '异机部署策略',
+      status: resourceDiag?.sameHostDeployment ? 'ok' : 'partial',
+      detail:
+        resourceDiag?.sameHostDeployment
+          ? '同机场景下无需额外判断'
+          : '异机部署时当前只识别目标 OpenClaw 主机与连接状态，不继续承诺宿主机资源采集',
+    },
+  ]
+  const hostResourceReady = !!resourceDiag?.sameHostDeployment || hostResourceChecks.every((item) => item.status === 'ok')
+  const hostResourceNextSteps = [
+    !resourceDiag?.targetHost ? '先确认面板已连接到目标 OpenClaw Gateway。' : null,
+    !resourceDiag?.sameHostDeployment
+      ? '若业务必须采集异机宿主机资源，建议后续改为独立宿主机采集器方案，不纳入当前 P0 主线。'
+      : null,
+  ].filter(Boolean) as string[]
 
   return (
     <div className="space-y-6">
@@ -402,6 +620,15 @@ export default function SettingsPage() {
         <h1 className="text-2xl font-bold">系统设置</h1>
         <p className="text-sm text-muted-foreground mt-1">管理连接、安全、外观及版本配置</p>
       </div>
+
+      <PanelAuditStrip
+        scope="panel"
+        label="本面板 Gateway 连接地址保存、清除覆盖等操作的审计摘要；关闭后仍可在协作页事件流中查看后续推送。"
+      />
+      <PanelAuditStrip
+        scope="policy"
+        label="只读模式与「允许变更」开关更新时的审计摘要；关闭后仍可在协作页事件流中查看后续推送。"
+      />
 
       {error && (
         <Card className="border-rose-500/30 bg-rose-500/5">
@@ -427,6 +654,7 @@ export default function SettingsPage() {
           <TabsList className="flex-wrap h-auto gap-1">
             <TabsTrigger value="connection">连接配置</TabsTrigger>
             <TabsTrigger value="security">安全设置</TabsTrigger>
+            <TabsTrigger value="notifications">通知设置</TabsTrigger>
             <TabsTrigger value="appearance">外观</TabsTrigger>
             <TabsTrigger value="version">版本与诊断</TabsTrigger>
             <TabsTrigger value="about">关于</TabsTrigger>
@@ -469,16 +697,26 @@ export default function SettingsPage() {
                   <Button
                     size="sm"
                     type="button"
-                    disabled={savingPanelGw || !draftPanelUrl.trim()}
+                    disabled={savingPanelGw || !draftPanelUrl.trim() || readOnly || !allowMutations}
                     onClick={() => void handleSavePanelGateway()}
                   >
                     {savingPanelGw ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
                     保存并重连
                   </Button>
                   {panelGw?.source === 'panel' && (
-                    <Button size="sm" type="button" variant="outline" disabled={savingPanelGw} onClick={() => void handleClearPanelGateway()}>
-                      改用环境变量/默认
-                    </Button>
+                    <HighRiskActionButton
+                      size="sm"
+                      variant="outline"
+                      idleLabel="改用环境变量/默认"
+                      confirmLabel="确认恢复默认"
+                      busyLabel="恢复中…"
+                      riskLabel="连接切换"
+                      riskMeta="将丢失当前面板本地地址"
+                      riskText="再次点击将删除面板本地保存的 Gateway 地址，并按环境变量 OPENCLAW_GATEWAY_URL 或内置默认地址重新连接。"
+                      loading={savingPanelGw}
+                      disabled={savingPanelGw || readOnly || !allowMutations}
+                      onConfirm={handleClearPanelGateway}
+                    />
                   )}
                 </div>
                 <div className="border-t pt-4 space-y-3">
@@ -503,17 +741,17 @@ export default function SettingsPage() {
               <CardContent>
                 <div className="space-y-3">
                   {connectionChecks.map((item) => (
-                    <div key={item.name} className="flex items-center justify-between p-3 rounded-lg border">
-                      <div className="flex items-center gap-3">
+                    <div key={item.name} className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                      <div className="flex items-center gap-3 min-w-0">
                         {item.status === 'ok' && <CheckCircle2 className="w-4 h-4 text-emerald-500" />}
                         {item.status === 'partial' && <AlertTriangle className="w-4 h-4 text-amber-500" />}
                         {item.status === 'missing' && <XCircle className="w-4 h-4 text-gray-400" />}
-                        <div>
+                        <div className="min-w-0">
                           <p className="text-sm font-medium">{item.name}</p>
                           <p className="text-[11px] text-muted-foreground">{item.detail}</p>
                         </div>
                       </div>
-                      <Badge variant={item.status === 'ok' ? 'success' : item.status === 'partial' ? 'warning' : 'secondary'} className="text-[10px]">
+                      <Badge variant={item.status === 'ok' ? 'success' : item.status === 'partial' ? 'warning' : 'secondary'} className="text-[10px] shrink-0">
                         {item.status === 'ok' ? '正常' : item.status === 'partial' ? '部分' : '异常'}
                       </Badge>
                     </div>
@@ -523,6 +761,142 @@ export default function SettingsPage() {
                   <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5', rechecking && 'animate-spin')} />
                   重新检测
                 </Button>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">宿主机资源诊断</CardTitle>
+                <CardDescription>当前版本以同机部署为准；异机部署时仅识别目标 OpenClaw 主机，不承诺展示其宿主机资源</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="p-3 rounded-lg bg-muted/50">
+                    <p className="text-[11px] text-muted-foreground">当前资源来源</p>
+                    <p className="text-sm font-semibold mt-0.5">{resourceDiag?.sourceLabel ?? '—'}</p>
+                    <p className="text-[11px] text-muted-foreground mt-1">{resourceDiag?.sourceHost ?? '—'}</p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-muted/50">
+                    <p className="text-[11px] text-muted-foreground">当前 OpenClaw 主机</p>
+                    <p className="text-sm font-semibold mt-0.5">
+                      {resourceDiag?.targetHost ?? '未识别'}
+                      {resourceDiag?.targetIp ? ` (${resourceDiag.targetIp})` : ''}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground mt-1">{resourceDiag?.targetPlatform ?? '—'}</p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-muted/50">
+                    <p className="text-[11px] text-muted-foreground">Node 调用能力</p>
+                    <p className="text-sm font-semibold mt-0.5">
+                      {resourceDiag?.nodeTransportAvailable ? '已开放' : '未开放'}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      在线 node 数：{onlineNodeCount}
+                      {resourceDiag?.nodeCountSource === 'node.list' ? '（来自 node.list）' : '（来自 presence）'}
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-muted/50">
+                    <p className="text-[11px] text-muted-foreground">资源相关方法</p>
+                    <p className="text-sm font-semibold mt-0.5">{resourceLikeMethods.length}</p>
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      总公开方法：{capabilitiesDiag?.count ?? 0}
+                    </p>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-dashed bg-amber-500/5 px-3 py-3 text-sm text-muted-foreground">
+                  {resourceDiag?.remoteMetricsHint ?? '暂无资源诊断信息'}
+                </div>
+                {resourceLikeMethods.length > 0 ? (
+                  <div className="rounded-lg border px-3 py-3">
+                    <p className="text-xs font-medium text-muted-foreground mb-2">当前实例暴露的资源相关方法</p>
+                    <div className="flex flex-wrap gap-2">
+                      {resourceLikeMethods.map((name) => (
+                        <Badge key={name} variant="secondary" className="text-[10px] font-mono">
+                          {name}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                <div className="rounded-lg border px-3 py-3 space-y-3">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <p className="text-xs font-medium text-muted-foreground">Node / Gateway 诊断（仅供排障）</p>
+                    <Badge variant={nodeDiag?.supported === false ? 'secondary' : onlineNodeCount > 0 ? 'success' : 'warning'} className="text-[10px]">
+                      {nodeDiag?.supported === false ? '不支持' : onlineNodeCount > 0 ? `${onlineNodeCount} 在线` : '0 在线'}
+                    </Badge>
+                  </div>
+                  <div className="rounded-lg border border-dashed bg-muted/30 px-3 py-3 text-sm text-muted-foreground">
+                    {nodeDiag?.hint ?? '尚未获取 node 诊断信息'}
+                  </div>
+                  {nodeDiag?.nodes && nodeDiag.nodes.length > 0 ? (
+                    <div className="space-y-2">
+                      {nodeDiag.nodes.map((node, idx) => (
+                        <div key={node.nodeId ?? `${node.label ?? 'node'}-${idx}`} className="rounded-lg border p-3">
+                          <div className="flex items-center justify-between gap-3 flex-wrap">
+                            <div>
+                              <p className="text-sm font-medium">{node.label ?? node.nodeId ?? '未命名 node'}</p>
+                              <p className="text-[11px] text-muted-foreground mt-1">
+                                {node.host ?? '未知主机'}
+                                {node.ip ? ` (${node.ip})` : ''}
+                                {node.platform ? ` · ${node.platform}` : ''}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {node.mode ? (
+                                <Badge variant="secondary" className="text-[10px] font-mono">
+                                  {node.mode}
+                                </Badge>
+                              ) : null}
+                              <Badge variant={node.online === false ? 'secondary' : 'success'} className="text-[10px]">
+                                {node.online === false ? '离线' : node.status ?? '在线'}
+                              </Badge>
+                            </div>
+                          </div>
+                          {node.nodeId ? (
+                            <p className="text-[11px] text-muted-foreground font-mono mt-2 break-all">{node.nodeId}</p>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="rounded-lg border px-3 py-3 space-y-3">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <p className="text-xs font-medium text-muted-foreground">当前产品策略判断</p>
+                    <Badge variant={hostResourceReady ? 'success' : 'warning'} className="text-[10px]">
+                      {hostResourceReady ? '同机可用' : '异机降级'}
+                    </Badge>
+                  </div>
+                  <div className="space-y-2">
+                    {hostResourceChecks.map((item) => (
+                      <div key={item.name} className="flex items-center justify-between gap-3 rounded-lg border p-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {item.status === 'ok' && <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />}
+                          {item.status === 'partial' && <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />}
+                          {item.status === 'missing' && <XCircle className="w-4 h-4 text-gray-400 shrink-0" />}
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium">{item.name}</p>
+                            <p className="text-[11px] text-muted-foreground">{item.detail}</p>
+                          </div>
+                        </div>
+                        <Badge variant={item.status === 'ok' ? 'success' : item.status === 'partial' ? 'warning' : 'secondary'} className="text-[10px] shrink-0">
+                          {item.status === 'ok' ? '正常' : item.status === 'partial' ? '待补齐' : '缺失'}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                  {hostResourceNextSteps.length > 0 ? (
+                    <div className="rounded-lg border border-dashed bg-primary/5 px-3 py-3">
+                      <p className="text-xs font-medium text-muted-foreground mb-2">建议下一步</p>
+                      <div className="space-y-1.5 text-sm text-muted-foreground">
+                        {hostResourceNextSteps.map((step, idx) => (
+                          <p key={step}>
+                            {idx + 1}. {step}
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
               </CardContent>
             </Card>
           </TabsContent>
@@ -541,8 +915,20 @@ export default function SettingsPage() {
                   desc={`gateway.auth.mode = ${authMode}；关闭后面板无需 Token 即可访问（仅限开发环境）`}
                   on={!!authMode && authMode !== '—' && authMode !== 'none'}
                 />
-                <LocalToggleField label="只读模式" desc="开启后禁止所有变更操作" defaultOn />
-                <LocalToggleField label="变更操作" desc="允许通过面板执行重启、删除等操作" defaultOn={false} />
+                <LocalToggleField
+                  label="只读模式"
+                  desc="开启后服务端将拒绝所有写操作，请求不会真正发往 Gateway。"
+                  on={readOnly}
+                  onChange={(next) => void handlePanelPolicyChange({ readOnly: next })}
+                  disabled={policyLoading}
+                />
+                <LocalToggleField
+                  label="变更操作"
+                  desc="关闭后禁止重置、删除、执行任务、技能安装等变更请求。"
+                  on={allowMutations}
+                  onChange={(next) => void handlePanelPolicyChange({ allowMutations: next })}
+                  disabled={policyLoading}
+                />
                 <ConfigToggleField
                   label="关闭设备鉴权（危险）"
                   desc="gateway.controlUi.dangerouslyDisableDeviceAuth"
@@ -589,6 +975,96 @@ export default function SettingsPage() {
             </Card>
           </TabsContent>
 
+          {/* Notifications */}
+          <TabsContent value="notifications" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">通知总开关</CardTitle>
+                <CardDescription>控制顶部系统提醒和全局 Toast 提示的显示行为</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <PreferenceToggleField
+                  label="启用通知"
+                  desc="关闭后会静默顶部提醒与全局 Toast。"
+                  on={notificationsEnabled}
+                  onChange={(next) => setNotificationPreference('enabled', next)}
+                />
+                <div className="flex gap-2 flex-wrap">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full sm:w-auto"
+                    type="button"
+                    onClick={() => {
+                      resetNotificationPreferences()
+                      toast('通知设置已恢复默认', 'success')
+                    }}
+                  >
+                    恢复默认
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">顶部系统提醒</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <PreferenceToggleField
+                  label="Gateway 断连提醒"
+                  desc="控制顶部铃铛中的 Gateway 离线提醒。"
+                  on={topbarGateway}
+                  onChange={(next) => setNotificationPreference('topbarGateway', next)}
+                />
+                <PreferenceToggleField
+                  label="配对待批准提醒"
+                  desc="控制设备等待配对批准时的提醒。"
+                  on={topbarPairing}
+                  onChange={(next) => setNotificationPreference('topbarPairing', next)}
+                />
+                <PreferenceToggleField
+                  label="新版本提醒"
+                  desc="控制发现新版本时的顶部提醒。"
+                  on={topbarUpdate}
+                  onChange={(next) => setNotificationPreference('topbarUpdate', next)}
+                />
+                <PreferenceToggleField
+                  label="人工介入提醒"
+                  desc="控制待审批人工介入项和最近介入动态的顶部提醒。"
+                  on={topbarIntervention}
+                  onChange={(next) => setNotificationPreference('topbarIntervention', next)}
+                />
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Toast 提示</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <PreferenceToggleField
+                  label="成功提示"
+                  desc="例如保存成功、导出完成、发送成功等。"
+                  on={toastSuccessEnabled}
+                  onChange={(next) => setNotificationPreference('toastSuccess', next)}
+                />
+                <PreferenceToggleField
+                  label="错误提示"
+                  desc="例如接口失败、连接异常、校验错误等。"
+                  on={toastErrorEnabled}
+                  onChange={(next) => setNotificationPreference('toastError', next)}
+                />
+                <PreferenceToggleField
+                  label="信息提示"
+                  desc="例如说明性提醒、回退到本地草稿等。"
+                  on={toastInfoEnabled}
+                  onChange={(next) => setNotificationPreference('toastInfo', next)}
+                />
+              </CardContent>
+            </Card>
+          </TabsContent>
+
           {/* Appearance */}
           <TabsContent value="appearance" className="space-y-4">
             <Card>
@@ -597,7 +1073,7 @@ export default function SettingsPage() {
                 <CardDescription>选择界面主题风格</CardDescription>
               </CardHeader>
               <CardContent>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   {[
                     { icon: Sun, label: '亮色', value: 'light' },
                     { icon: Moon, label: '暗色', value: 'dark' },
@@ -667,10 +1143,19 @@ export default function SettingsPage() {
                         <AlertTriangle className="w-4 h-4 text-amber-500" />
                         <span className="text-sm font-medium">有新版本可用</span>
                       </div>
-                      <Button size="sm" type="button" disabled={upgradeLoading} onClick={() => void handleUpgrade()}>
-                        <ArrowUpRight className="w-3.5 h-3.5 mr-1.5" />
-                        {upgradeLoading ? '执行中…' : `升级到 ${latestVersion}`}
-                      </Button>
+                      <HighRiskActionButton
+                        size="sm"
+                        idleLabel={`升级到 ${latestVersion}`}
+                        confirmLabel="确认触发升级"
+                        busyLabel="执行中…"
+                        riskLabel="影响运行态"
+                        riskMeta="升级期间可能短暂不可用"
+                        riskText={`再次点击将立即触发升级任务，版本目标为 ${latestVersion}。执行期间可能影响当前实例可用性。`}
+                        icon={<ArrowUpRight className="w-3.5 h-3.5" />}
+                        loading={upgradeLoading}
+                        disabled={upgradeLoading || readOnly || !allowMutations}
+                        onConfirm={handleUpgrade}
+                      />
                     </div>
                   </div>
                 )}

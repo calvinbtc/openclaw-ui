@@ -1,315 +1,39 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Radio, Plus, Settings2, Power, PowerOff, Trash2, TestTube2, RefreshCw,
   CheckCircle2, XCircle, AlertCircle, ChevronRight, X, Eye, EyeOff,
   Save, QrCode, Globe, Bot, MessageSquare, Users, Hash, Link2,
-  ExternalLink, Copy, ToggleLeft, ToggleRight, Pencil, Download, Upload, RotateCcw,
+  ExternalLink, Copy, ToggleLeft, ToggleRight, Pencil, Download, Upload, RotateCcw, CloudUpload,
 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
+import { PanelAuditStrip } from '@/components/PanelAuditStrip'
+import { HighRiskActionButton } from '@/components/HighRiskActionButton'
+import { DraftWorkspaceBanner } from '@/components/DraftWorkspaceBanner'
+import { SaveCheckPanel } from '@/components/SaveCheckPanel'
+import { SaveStateNotice } from '@/components/SaveStateNotice'
+import {
+  cloneChannel,
+  createCustomChannel,
+  deriveChannelStatusFromGatewayRaw,
+  inspectChannelDraft,
+  mergeGatewayAndMockChannels,
+  type ChannelConfig,
+  type ChannelStatus,
+  type ConfigField,
+} from '@/lib/channels-config'
+import { configPayloadToMergeRoot, stringifyConfigRoot } from '@/lib/config-merge-root'
+import { mergeChannelsIntoConfigRoot, validateChannelsForGatewayPush } from '@/lib/channels-merge'
 import { cn } from '@/lib/utils'
 import { useGatewayStore } from '@/stores/gateway'
+import { usePanelPolicyStore } from '@/stores/panel-policy'
 import { api } from '@/lib/api'
+import { exportDraftWithFeedback, importDraftWithFeedback, resetDraftWithFeedback } from '@/lib/draft-workspace'
 import { toast } from '@/lib/toast'
-import { clearLocalDraft, downloadJsonFile, loadLocalDraft, pickJsonFile, saveLocalDraft } from '@/lib/local-draft'
-
-type ChannelStatus = 'connected' | 'disconnected' | 'error' | 'pending'
-
-interface ChannelAccount {
-  id: string
-  name: string
-  isDefault: boolean
-  status: ChannelStatus
-  lastActive?: string
-}
-
-interface ChannelConfig {
-  id: string
-  type: string
-  name: string
-  icon: string
-  color: string
-  description: string
-  enabled: boolean
-  status: ChannelStatus
-  accounts: ChannelAccount[]
-  botName?: string
-  messageCount24h: number
-  fields: ConfigField[]
-  boundAgents?: string[]
-  defaultAgent?: string
-  custom?: boolean
-}
-
-interface ConfigField {
-  key: string
-  label: string
-  type: 'text' | 'password' | 'url' | 'textarea' | 'select' | 'toggle'
-  value: string
-  placeholder?: string
-  hint?: string
-  options?: { label: string; value: string }[]
-  required?: boolean
-}
-
-const mockChannels: ChannelConfig[] = [
-  {
-    id: 'ch-feishu',
-    type: 'feishu',
-    name: '飞书',
-    icon: '🔵',
-    color: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
-    description: '飞书机器人，支持单聊和群聊消息',
-    enabled: true,
-    status: 'connected',
-    botName: 'OpenClaw 助手',
-    messageCount24h: 156,
-    accounts: [
-      { id: 'fs-1', name: 'OpenClaw 助手', isDefault: true, status: 'connected', lastActive: '2 分钟前' },
-    ],
-    fields: [
-      { key: 'app_id', label: 'App ID', type: 'text', value: 'cli_a5f****3d01e', required: true, hint: '飞书开放平台应用 ID' },
-      { key: 'app_secret', label: 'App Secret', type: 'password', value: 'v2_****_hidden', required: true, hint: '飞书开放平台应用密钥' },
-      { key: 'encrypt_key', label: 'Encrypt Key', type: 'password', value: '', placeholder: '可选，事件订阅加密密钥', hint: '用于解密飞书推送的事件消息' },
-      { key: 'verification_token', label: 'Verification Token', type: 'password', value: 'veri_****_tok', hint: '事件订阅验证 Token' },
-      { key: 'bot_name', label: '机器人名称', type: 'text', value: 'OpenClaw 助手', hint: '在飞书中显示的机器人名称' },
-      { key: 'single_chat', label: '启用单聊', type: 'toggle', value: 'true', hint: '允许用户与机器人私聊' },
-      { key: 'group_chat', label: '启用群聊', type: 'toggle', value: 'true', hint: '允许在群组中 @机器人 触发' },
-    ],
-  },
-  {
-    id: 'ch-wechat',
-    type: 'wechat',
-    name: '微信',
-    icon: '🟢',
-    color: 'bg-green-500/10 text-green-600 border-green-500/20',
-    description: '个人微信接入，通过扫码登录',
-    enabled: true,
-    status: 'connected',
-    botName: 'AI小助手',
-    messageCount24h: 89,
-    accounts: [
-      { id: 'wx-1', name: 'AI小助手', isDefault: true, status: 'connected', lastActive: '5 分钟前' },
-    ],
-    fields: [
-      { key: 'channel_type', label: '接入方式', type: 'select', value: 'wechat_personal', options: [
-        { label: '个人微信 (openclaw-weixin)', value: 'wechat_personal' },
-        { label: '企业微信应用', value: 'wechat_work' },
-        { label: '微信公众号', value: 'wechat_mp' },
-      ], hint: '选择微信接入类型' },
-      { key: 'hot_reload', label: '热登录', type: 'toggle', value: 'true', hint: '启用后重启时自动恢复登录状态' },
-      { key: 'single_chat_prefix', label: '单聊触发前缀', type: 'text', value: '', placeholder: '留空则所有消息都触发', hint: '例如设为 "AI" 则只有以 AI 开头的消息才会触发' },
-      { key: 'group_chat_prefix', label: '群聊触发前缀', type: 'text', value: '@bot', hint: '群聊中触发机器人的前缀' },
-      { key: 'group_name_whitelist', label: '群聊白名单', type: 'textarea', value: 'AI 讨论群\n技术交流群', placeholder: '每行一个群名', hint: '只在这些群中响应，留空则响应所有群' },
-    ],
-  },
-  {
-    id: 'ch-telegram',
-    type: 'telegram',
-    name: 'Telegram',
-    icon: '✈️',
-    color: 'bg-sky-500/10 text-sky-600 border-sky-500/20',
-    description: 'Telegram Bot，支持私聊和群组',
-    enabled: true,
-    status: 'connected',
-    botName: '@openclaw_bot',
-    messageCount24h: 234,
-    accounts: [
-      { id: 'tg-1', name: '@openclaw_bot', isDefault: true, status: 'connected', lastActive: '1 分钟前' },
-    ],
-    fields: [
-      { key: 'bot_token', label: 'Bot Token', type: 'password', value: '7012****:AAH_****hidden', required: true, hint: '从 @BotFather 获取的 Bot Token' },
-      { key: 'proxy', label: '代理地址', type: 'url', value: 'http://127.0.0.1:7890', placeholder: 'http://host:port 或 socks5://host:port', hint: '如果网络环境需要代理才能访问 Telegram' },
-      { key: 'allowed_users', label: '允许的用户 ID', type: 'textarea', value: '', placeholder: '每行一个 User ID，留空则允许所有人', hint: '限制只有指定用户才能与 Bot 对话' },
-      { key: 'group_bot_commands', label: '群组命令模式', type: 'toggle', value: 'true', hint: '在群组中需通过 /ask 等命令触发' },
-    ],
-  },
-  {
-    id: 'ch-dingtalk',
-    type: 'dingtalk',
-    name: '钉钉',
-    icon: '🔷',
-    color: 'bg-indigo-500/10 text-indigo-600 border-indigo-500/20',
-    description: '钉钉机器人，支持单聊和群聊',
-    enabled: false,
-    status: 'disconnected',
-    messageCount24h: 0,
-    accounts: [],
-    fields: [
-      { key: 'app_key', label: 'AppKey', type: 'text', value: '', required: true, placeholder: '钉钉开放平台 AppKey', hint: '在钉钉开发者后台获取' },
-      { key: 'app_secret', label: 'AppSecret', type: 'password', value: '', required: true, placeholder: '钉钉开放平台 AppSecret' },
-      { key: 'robot_code', label: '机器人编码', type: 'text', value: '', placeholder: '机器人的唯一标识' },
-    ],
-  },
-  {
-    id: 'ch-slack',
-    type: 'slack',
-    name: 'Slack',
-    icon: '💜',
-    color: 'bg-purple-500/10 text-purple-600 border-purple-500/20',
-    description: 'Slack Bot，适合国际团队协作',
-    enabled: false,
-    status: 'disconnected',
-    messageCount24h: 0,
-    accounts: [],
-    fields: [
-      { key: 'bot_token', label: 'Bot Token', type: 'password', value: '', required: true, placeholder: 'xoxb-****', hint: 'Slack App 的 Bot User OAuth Token' },
-      { key: 'app_token', label: 'App Token', type: 'password', value: '', required: true, placeholder: 'xapp-****', hint: '用于 Socket Mode 连接' },
-      { key: 'signing_secret', label: 'Signing Secret', type: 'password', value: '', hint: '验证请求来源' },
-    ],
-  },
-  {
-    id: 'ch-discord',
-    type: 'discord',
-    name: 'Discord',
-    icon: '🎮',
-    color: 'bg-violet-500/10 text-violet-600 border-violet-500/20',
-    description: 'Discord Bot，适合社区运营',
-    enabled: false,
-    status: 'disconnected',
-    messageCount24h: 0,
-    accounts: [],
-    fields: [
-      { key: 'bot_token', label: 'Bot Token', type: 'password', value: '', required: true, placeholder: 'MTI3****hidden', hint: '从 Discord Developer Portal 获取' },
-      { key: 'application_id', label: 'Application ID', type: 'text', value: '', required: true, placeholder: 'Discord Application ID' },
-      { key: 'allowed_channels', label: '允许的频道 ID', type: 'textarea', value: '', placeholder: '每行一个 Channel ID，留空则允许所有频道' },
-    ],
-  },
-  {
-    id: 'ch-web',
-    type: 'web',
-    name: 'Web 接口',
-    icon: '🌐',
-    color: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20',
-    description: 'HTTP API / WebSocket 接口，适合自定义集成',
-    enabled: true,
-    status: 'connected',
-    messageCount24h: 42,
-    accounts: [
-      { id: 'web-1', name: 'HTTP API', isDefault: true, status: 'connected', lastActive: '刚刚' },
-    ],
-    fields: [
-      { key: 'api_port', label: 'API 端口', type: 'text', value: '18789', hint: '与 Gateway 共用端口' },
-      { key: 'websocket', label: '启用 WebSocket', type: 'toggle', value: 'true', hint: '开启实时消息推送' },
-      { key: 'cors_origins', label: 'CORS 允许来源', type: 'text', value: '*', placeholder: '* 或具体域名', hint: '跨域请求允许的来源' },
-      { key: 'auth_required', label: '接口鉴权', type: 'toggle', value: 'true', hint: '是否需要 API Key 访问' },
-    ],
-  },
-]
-
-function mockChannelByType(type: string): ChannelConfig | undefined {
-  return mockChannels.find((m) => m.type === type)
-}
-
-function presentationForType(type: string, label?: string): Pick<ChannelConfig, 'icon' | 'color' | 'name' | 'description'> {
-  const m = mockChannelByType(type)
-  const displayName = (label && label.trim()) ? label.trim() : (m?.name ?? type)
-  if (m) {
-    return {
-      icon: m.icon,
-      color: m.color,
-      name: displayName,
-      description: m.description,
-    }
-  }
-  return {
-    icon: '📡',
-    color: 'bg-muted/50 text-foreground border-border',
-    name: displayName,
-    description: `${displayName} 频道`,
-  }
-}
-
-function gatewayChannelToConfig(
-  type: string,
-  raw: Record<string, unknown> | null | undefined,
-  channelLabels: Record<string, string>,
-): ChannelConfig {
-  const base = mockChannelByType(type)
-  const pres = presentationForType(type, channelLabels[type])
-  const configured = Boolean(raw?.configured)
-  const running = Boolean(raw?.running)
-  const lastError = raw?.lastError
-  let status: ChannelStatus = 'disconnected'
-  if (lastError) status = 'error'
-  else if (running) status = 'connected'
-
-  const probe = raw?.probe as Record<string, unknown> | undefined
-  const bot = probe?.bot as Record<string, unknown> | undefined
-  const botUsername = bot?.username
-  const botId = bot?.id
-  let botName: string | undefined
-  if (botUsername != null && String(botUsername).length > 0) {
-    const u = String(botUsername)
-    botName = u.startsWith('@') ? u : `@${u}`
-  } else if (botId != null) {
-    botName = String(botId)
-  } else {
-    botName = base?.botName
-  }
-
-  const accountsObj = raw?.accounts as Record<string, Record<string, unknown>> | undefined
-  let accounts: ChannelAccount[] = []
-  if (accountsObj && Object.keys(accountsObj).length > 0) {
-    const defaultId = raw?.accountId != null ? String(raw.accountId) : undefined
-    accounts = Object.entries(accountsObj).map(([id, acc]) => ({
-      id,
-      name: (acc?.name ?? acc?.label ?? id) as string,
-      isDefault: defaultId ? id === defaultId : false,
-      status: (running && configured ? 'connected' : 'disconnected') as ChannelStatus,
-      lastActive: acc?.lastActive != null ? String(acc.lastActive) : undefined,
-    }))
-    if (!accounts.some((a) => a.isDefault) && accounts.length > 0) {
-      accounts = accounts.map((a, i) => ({ ...a, isDefault: i === 0 }))
-    }
-  } else if (botName && configured) {
-    accounts = [
-      {
-        id: `${type}-default`,
-        name: botName,
-        isDefault: true,
-        status: running ? 'connected' : 'disconnected',
-      },
-    ]
-  }
-
-  return {
-    id: base?.id ?? `ch-${type}`,
-    type,
-    name: pres.name,
-    icon: pres.icon,
-    color: pres.color,
-    description: pres.description,
-    enabled: configured,
-    status,
-    accounts,
-    botName,
-    messageCount24h: base?.messageCount24h ?? 0,
-    fields: base?.fields ?? [],
-  }
-}
-
-function mergeGatewayAndMockChannels(
-  gatewayChannels: Record<string, unknown> | null | undefined,
-  channelOrder: string[],
-  channelLabels: Record<string, string>,
-): ChannelConfig[] {
-  const fromGateway: ChannelConfig[] = []
-  const typesFromGateway = new Set<string>()
-  const gc = gatewayChannels && typeof gatewayChannels === 'object' ? gatewayChannels : {}
-
-  for (const key of channelOrder) {
-    const raw = gc[key]
-    if (raw == null || typeof raw !== 'object') continue
-    fromGateway.push(gatewayChannelToConfig(key, raw as Record<string, unknown>, channelLabels))
-    typesFromGateway.add(key)
-  }
-
-  const mockOnly = mockChannels.filter((m) => !typesFromGateway.has(m.type))
-  return [...fromGateway, ...mockOnly]
-}
+import { downloadDraftBackup } from '@/lib/local-draft'
+import { useLocalDraftPersistence } from '@/hooks/useLocalDraftPersistence'
 
 const statusConfig: Record<ChannelStatus, { label: string; color: string; icon: React.ElementType }> = {
   connected: { label: '已连接', color: 'text-emerald-500', icon: CheckCircle2 },
@@ -318,43 +42,6 @@ const statusConfig: Record<ChannelStatus, { label: string; color: string; icon: 
   pending: { label: '连接中', color: 'text-amber-500', icon: RefreshCw },
 }
 const CHANNELS_DRAFT_KEY = 'openclaw-ui-channels-draft'
-
-function cloneChannel(channel: ChannelConfig): ChannelConfig {
-  return {
-    ...channel,
-    accounts: channel.accounts.map((acc) => ({ ...acc })),
-    fields: channel.fields.map((field) => ({
-      ...field,
-      options: field.options ? field.options.map((opt) => ({ ...opt })) : undefined,
-    })),
-    boundAgents: [...(channel.boundAgents ?? ['龙虾主管'])],
-    defaultAgent: channel.defaultAgent ?? '龙虾主管',
-  }
-}
-
-function createCustomChannel(): ChannelConfig {
-  return {
-    id: `ch-custom-${Date.now()}`,
-    type: `custom-${Date.now()}`,
-    name: '自定义频道',
-    icon: '🧩',
-    color: 'bg-primary/10 text-primary border-primary/20',
-    description: '自定义接入渠道',
-    enabled: false,
-    status: 'disconnected',
-    accounts: [],
-    botName: '',
-    messageCount24h: 0,
-    fields: [
-      { key: 'endpoint', label: 'Webhook 地址', type: 'url', value: '', placeholder: 'https://example.com/webhook', required: true, hint: '接收消息的目标地址' },
-      { key: 'secret', label: '签名密钥', type: 'password', value: '', placeholder: '可选', hint: '用于校验请求签名' },
-      { key: 'bot_name', label: '机器人名称', type: 'text', value: '', placeholder: '例如 OpenClaw Custom Bot' },
-    ],
-    boundAgents: ['龙虾主管'],
-    defaultAgent: '龙虾主管',
-    custom: true,
-  }
-}
 
 function FieldInput({
   field,
@@ -446,12 +133,14 @@ function FieldInput({
 
 function ChannelCard({ channel, onEdit }: { channel: ChannelConfig; onEdit: (c: ChannelConfig) => void }) {
   const sc = statusConfig[channel.status]
+  const isTemplate = channel.template === true
 
   return (
     <Card className={cn(
       'hover:shadow-md transition-all cursor-pointer group',
       channel.enabled && channel.status === 'connected' && 'border-emerald-500/20',
-      !channel.enabled && 'opacity-70',
+      !channel.enabled && !isTemplate && 'opacity-70',
+      isTemplate && 'border-dashed',
     )} onClick={() => onEdit(channel)}>
       <CardContent className="p-5">
         <div className="flex items-start justify-between mb-3">
@@ -462,19 +151,23 @@ function ChannelCard({ channel, onEdit }: { channel: ChannelConfig; onEdit: (c: 
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="font-semibold">{channel.name}</h3>
-                {channel.enabled ? (
+                {isTemplate ? (
+                  <Badge variant="secondary" className="text-[10px]">接入模板</Badge>
+                ) : channel.enabled ? (
                   <Badge variant="success" className="text-[10px]">已启用</Badge>
                 ) : (
                   <Badge variant="secondary" className="text-[10px]">未启用</Badge>
                 )}
               </div>
-              <p className="text-xs text-muted-foreground mt-0.5">{channel.description}</p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {isTemplate ? `${channel.description}（当前为模板，尚未发现真实接入）` : channel.description}
+              </p>
             </div>
           </div>
           <ChevronRight className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity mt-1" />
         </div>
 
-        {channel.enabled && (
+        {!isTemplate && channel.enabled && (
           <>
             <div className="flex items-center gap-4 mb-3 text-xs">
               <div className="flex items-center gap-1.5">
@@ -520,11 +213,15 @@ function ChannelCard({ channel, onEdit }: { channel: ChannelConfig; onEdit: (c: 
           </>
         )}
 
-        {!channel.enabled && (
+        {isTemplate ? (
+          <div className="mt-2 p-2.5 rounded-lg border border-dashed text-center text-xs text-muted-foreground">
+            点击按此模板创建本地草稿配置
+          </div>
+        ) : !channel.enabled ? (
           <div className="mt-2 p-2.5 rounded-lg border border-dashed text-center text-xs text-muted-foreground">
             点击配置并启用此频道
           </div>
-        )}
+        ) : null}
       </CardContent>
     </Card>
   )
@@ -535,19 +232,26 @@ function ChannelEditPanel({
   onClose,
   onSave,
   onDelete,
+  mutationBlocked,
+  mutationBlockedText,
 }: {
   channel: ChannelConfig
   onClose: () => void
-  onSave: (channel: ChannelConfig) => void
+  onSave: (channel: ChannelConfig, summary: string) => void
   onDelete: (channel: ChannelConfig) => void
+  mutationBlocked: boolean
+  mutationBlockedText: string
 }) {
   const [draft, setDraft] = useState<ChannelConfig>(() => cloneChannel(channel))
   const [testing, setTesting] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
+  const [lastSavedSummary, setLastSavedSummary] = useState<string | null>(null)
+  const refreshGateway = useGatewayStore((s) => s.refresh)
   const availableAgents = ['龙虾主管', '代码工程师', '文档撰写员', '测试专员']
 
   useEffect(() => {
     setDraft(cloneChannel(channel))
+    setLastSavedSummary(null)
   }, [channel])
 
   const sc = statusConfig[draft.status]
@@ -561,8 +265,28 @@ function ChannelEditPanel({
   }
 
   const missingRequired = draft.fields.filter((field) => field.required && !field.value.trim())
+  const persistedDraft = useMemo(
+    () => ({ ...draft, template: channel.template ? false : draft.template }),
+    [channel.template, draft],
+  )
+  const draftCheck = useMemo(
+    () => inspectChannelDraft(channel.custom ? null : channel, persistedDraft),
+    [channel, persistedDraft],
+  )
+  const isDirty = useMemo(
+    () => JSON.stringify(persistedDraft) !== JSON.stringify(channel),
+    [channel, persistedDraft],
+  )
+
+  useEffect(() => {
+    if (isDirty && lastSavedSummary) setLastSavedSummary(null)
+  }, [isDirty, lastSavedSummary])
 
   const handleTest = async () => {
+    if (mutationBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     if (!draft.enabled) {
       toast('请先启用频道', 'info')
       return
@@ -575,26 +299,75 @@ function ChannelEditPanel({
     setTesting(true)
     setDraft((prev) => ({ ...prev, status: 'pending' }))
     try {
-      await api.channelsStatus()
-      setDraft((prev) => ({ ...prev, status: 'connected' }))
-      toast(`${draft.name} 测试通过`, 'success')
-    } catch {
-      setDraft((prev) => ({ ...prev, status: 'connected' }))
-      toast(`${draft.name} 已通过本地配置校验`, 'success')
+      const t0 = performance.now()
+      const res = (await api.channelsStatus()) as {
+        ok?: boolean
+        data?: { channels?: Record<string, unknown> }
+        error?: string
+        source?: string
+      }
+      const rtt = Math.round(performance.now() - t0)
+      if (res.ok === false) throw new Error(res.error || 'channels.status 失败')
+
+      const raw = res.data?.channels?.[draft.type] as Record<string, unknown> | undefined
+      const nextStatus = deriveChannelStatusFromGatewayRaw(raw)
+      setDraft((prev) => ({ ...prev, status: nextStatus }))
+      void refreshGateway()
+
+      const snapNote = res.source === 'snapshot' ? '（快照数据，本次可能未带 probe）' : ''
+      const statusLabel = statusConfig[nextStatus].label
+
+      if (draft.custom || /^custom-\d+$/i.test(draft.type)) {
+        toast(`自定义频道：网关未返回类型「${draft.type}」的状态块；${rtt}ms${snapNote}`, 'info')
+        return
+      }
+      if (!raw) {
+        toast(`网关尚无「${draft.type}」状态；请先「提交到 Gateway」写入配置。${rtt}ms${snapNote}`, 'info')
+        return
+      }
+      toast(`${draft.name}：远端状态「${statusLabel}」· ${rtt}ms${snapNote}`, nextStatus === 'error' ? 'error' : 'success')
+    } catch (e) {
+      setDraft((prev) => ({ ...prev, status: 'error' }))
+      toast(e instanceof Error ? e.message : 'channels.status 调用失败', 'error')
     } finally {
       setTesting(false)
     }
   }
 
   const handleReconnect = async () => {
+    if (mutationBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     setReconnecting(true)
     setDraft((prev) => ({ ...prev, status: 'pending' }))
     try {
-      await api.channelsStatus()
-      setDraft((prev) => ({ ...prev, status: prev.enabled ? 'connected' : 'disconnected' }))
-      toast(`${draft.name} 已重新检测连接`, 'success')
+      const t0 = performance.now()
+      const res = (await api.channelsStatus()) as {
+        ok?: boolean
+        data?: { channels?: Record<string, unknown> }
+        error?: string
+        source?: string
+      }
+      const rtt = Math.round(performance.now() - t0)
+      if (res.ok === false) throw new Error(res.error || 'channels.status 失败')
+
+      const raw = res.data?.channels?.[draft.type] as Record<string, unknown> | undefined
+      const nextStatus = deriveChannelStatusFromGatewayRaw(raw)
+      setDraft((prev) => ({
+        ...prev,
+        status: prev.enabled ? nextStatus : 'disconnected',
+      }))
+      void refreshGateway()
+
+      const snapNote = res.source === 'snapshot' ? '（快照）' : ''
+      const label = draft.enabled ? statusConfig[nextStatus].label : statusConfig.disconnected.label
+      toast(`${draft.name}：已拉取远端状态「${label}」· ${rtt}ms${snapNote}`, draft.enabled && nextStatus === 'error' ? 'error' : 'success')
     } catch (e) {
-      setDraft((prev) => ({ ...prev, status: prev.enabled ? 'connected' : 'disconnected' }))
+      setDraft((prev) => ({
+        ...prev,
+        status: prev.enabled ? 'error' : 'disconnected',
+      }))
       toast(e instanceof Error ? e.message : '重连检测失败', 'error')
     } finally {
       setReconnecting(false)
@@ -602,6 +375,10 @@ function ChannelEditPanel({
   }
 
   const handleAddAccount = () => {
+    if (mutationBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     const nextName = window.prompt('请输入账户名称', draft.botName || `${draft.name} 账户`)
     if (!nextName) return
     setDraft((prev) => ({
@@ -621,6 +398,10 @@ function ChannelEditPanel({
   }
 
   const handleEditAccount = (id: string) => {
+    if (mutationBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     const target = draft.accounts.find((acc) => acc.id === id)
     if (!target) return
     const nextName = window.prompt('编辑账户名称', target.name)
@@ -633,8 +414,12 @@ function ChannelEditPanel({
   }
 
   const handleDeleteAccount = (id: string) => {
+    if (mutationBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     const target = draft.accounts.find((acc) => acc.id === id)
-    if (!target || !window.confirm(`确认删除账户「${target.name}」吗？`)) return
+    if (!target) return
     setDraft((prev) => {
       const remaining = prev.accounts.filter((acc) => acc.id !== id)
       return {
@@ -647,14 +432,14 @@ function ChannelEditPanel({
 
   return (
     <div className="fixed inset-y-0 right-0 w-full max-w-xl bg-card border-l shadow-xl z-50 flex flex-col">
-      <div className="flex items-center justify-between p-4 border-b shrink-0">
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between gap-3 p-4 border-b shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
           <div className={cn('w-10 h-10 rounded-xl flex items-center justify-center text-lg border', draft.color)}>
             {draft.icon}
           </div>
-          <div>
-            <h2 className="font-bold">{draft.name} 频道配置</h2>
-            <p className="text-xs text-muted-foreground">{draft.description}</p>
+          <div className="min-w-0">
+            <h2 className="font-bold truncate">{draft.name} 频道配置</h2>
+            <p className="text-xs text-muted-foreground truncate">{draft.description}</p>
           </div>
         </div>
         <Button variant="ghost" size="icon" onClick={onClose}>
@@ -664,7 +449,7 @@ function ChannelEditPanel({
 
       <div className="flex-1 overflow-y-auto">
         <Tabs defaultValue="config" className="w-full">
-          <TabsList className="w-full justify-start rounded-none border-b bg-transparent px-4 h-auto py-0">
+          <TabsList className="w-full justify-start rounded-none border-b bg-transparent px-4 h-auto py-1 flex-wrap">
             {[
               { v: 'config', l: '基本配置' },
               { v: 'accounts', l: '账户管理' },
@@ -696,8 +481,8 @@ function ChannelEditPanel({
               />
             </div>
 
-            <div className="flex items-center justify-between p-4 rounded-lg border bg-muted/30">
-              <div>
+            <div className="flex items-center justify-between gap-3 flex-wrap p-4 rounded-lg border bg-muted/30">
+              <div className="min-w-0">
                 <p className="text-sm font-semibold">启用频道</p>
                 <p className="text-[11px] text-muted-foreground mt-0.5">启用后 OpenClaw 将监听此频道的消息</p>
               </div>
@@ -713,17 +498,17 @@ function ChannelEditPanel({
             </div>
 
             {draft.enabled && (
-              <div className="flex items-center gap-3 p-3 rounded-lg border">
+              <div className="flex items-center gap-3 p-3 rounded-lg border flex-wrap">
                 <sc.icon className={cn('w-5 h-5', sc.color)} />
-                <div>
+                <div className="min-w-0">
                   <p className="text-sm font-medium">当前状态：{sc.label}</p>
                   {draft.botName && <p className="text-xs text-muted-foreground">Bot: {draft.botName}</p>}
                 </div>
-                <div className="ml-auto flex gap-1.5">
-                  <Button variant="outline" size="sm" className="text-xs h-7" disabled={testing} onClick={() => void handleTest()}>
+                <div className="ml-auto flex gap-1.5 flex-wrap w-full sm:w-auto">
+                  <Button variant="outline" size="sm" className="text-xs h-7" disabled={testing || mutationBlocked} onClick={() => void handleTest()}>
                     <TestTube2 className="w-3 h-3 mr-1" /> {testing ? '测试中' : '测试'}
                   </Button>
-                  <Button variant="outline" size="sm" className="text-xs h-7" disabled={reconnecting} onClick={() => void handleReconnect()}>
+                  <Button variant="outline" size="sm" className="text-xs h-7" disabled={reconnecting || mutationBlocked} onClick={() => void handleReconnect()}>
                     <RefreshCw className={cn('w-3 h-3 mr-1', reconnecting && 'animate-spin')} /> 重连
                   </Button>
                 </div>
@@ -731,17 +516,25 @@ function ChannelEditPanel({
             )}
 
             {draft.type === 'wechat' && draft.enabled && (
-              <div className="p-4 rounded-lg border border-dashed bg-green-500/5 text-center space-y-2">
-                <QrCode className="w-8 h-8 text-green-600 mx-auto" />
-                <p className="text-sm font-medium text-green-700">微信扫码登录</p>
-                <p className="text-xs text-muted-foreground">首次连接或登录过期时需要扫码</p>
+              <div className="p-4 rounded-lg border border-dashed border-amber-500/25 bg-amber-500/5 text-left space-y-2">
+                <div className="flex items-start gap-2">
+                  <QrCode className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-sm font-medium text-amber-950 dark:text-amber-100">微信扫码登录（面板未实现）</p>
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      当前 OpenClaw UI 不提供二维码生成或登录会话管理。请使用 Gateway 配套流程或命令行完成登录；此处仅保留频道参数编辑与配置提交。
+                    </p>
+                  </div>
+                </div>
                 <Button
+                  type="button"
                   size="sm"
                   variant="outline"
-                  className="text-xs"
-                  onClick={() => toast('已生成模拟二维码，请接入实际登录接口后替换', 'info')}
+                  className="text-xs w-full sm:w-auto opacity-60"
+                  disabled
+                  title="尚未接入：需 Gateway 侧微信登录 API 后再开放"
                 >
-                  <QrCode className="w-3.5 h-3.5 mr-1.5" /> 生成登录二维码
+                  <QrCode className="w-3.5 h-3.5 mr-1.5" /> 生成登录二维码（未接入）
                 </Button>
               </div>
             )}
@@ -756,29 +549,63 @@ function ChannelEditPanel({
               ))}
             </div>
 
-            <Button
+            <SaveCheckPanel
+              successText="基础字段校验通过"
+              errors={draftCheck.errors}
+              warnings={draftCheck.warnings}
+              currentLimit={mutationBlocked ? mutationBlockedText : null}
+              summary={draftCheck.summary}
+            />
+            <SaveStateNotice
+              dirty={isDirty}
+              savedText={lastSavedSummary ? `本地草稿已更新：${lastSavedSummary}` : null}
+              dirtyText="当前频道存在未保存更改，确认保存后写入面板本地草稿；写入 OpenClaw 请在列表页使用「提交到 Gateway」。"
+            />
+
+            <HighRiskActionButton
               className="w-full"
               size="sm"
-              onClick={() => {
+              idleLabel="保存配置"
+              confirmLabel="确认保存"
+              busyLabel="保存中…"
+              riskText={[
+                channel.custom ? '将新增一份新的频道本地草稿。' : `将覆盖频道「${channel.name}」的当前本地草稿。`,
+                `变更摘要：${draftCheck.summary}`,
+                ...(draftCheck.warnings.length > 0 ? [`注意事项：${draftCheck.warnings.join('；')}`] : []),
+              ].join('\n')}
+              icon={<Save className="w-3.5 h-3.5" />}
+              disabled={mutationBlocked}
+              onConfirm={() => {
+                if (mutationBlocked) {
+                  toast(mutationBlockedText, 'error')
+                  return
+                }
                 if (missingRequired.length > 0) {
                   toast(`请填写：${missingRequired.map((item) => item.label).join('、')}`, 'error')
                   return
                 }
-                onSave({
-                  ...draft,
-                  status: draft.enabled ? (draft.status === 'error' ? 'error' : 'connected') : 'disconnected',
-                })
+                if (draftCheck.errors.length > 0) {
+                  toast(draftCheck.errors.join('；'), 'error')
+                  return
+                }
+                const finalizedDraft: ChannelConfig = {
+                  ...persistedDraft,
+                  template: persistedDraft.template ?? false,
+                  status: persistedDraft.enabled
+                    ? (persistedDraft.status === 'error' ? 'error' : 'connected')
+                    : 'disconnected',
+                }
+                onSave(finalizedDraft, draftCheck.summary)
+                setLastSavedSummary(draftCheck.summary)
                 onClose()
               }}
-            >
-              <Save className="w-3.5 h-3.5 mr-1.5" /> 保存配置
-            </Button>
+            />
           </TabsContent>
 
           <TabsContent value="accounts" className="p-4 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
               <p className="text-sm font-semibold">频道账户</p>
-              <Button size="sm" variant="outline" className="text-xs h-7" onClick={handleAddAccount}>
+              <Button size="sm" variant="outline" className="text-xs h-7" disabled={mutationBlocked} onClick={handleAddAccount}>
                 <Plus className="w-3 h-3 mr-1" /> 添加账户
               </Button>
             </div>
@@ -788,33 +615,44 @@ function ChannelEditPanel({
                 {draft.accounts.map((acc) => {
                   const accStatus = statusConfig[acc.status]
                   return (
-                    <div key={acc.id} className="flex items-center justify-between p-3 rounded-lg border">
-                      <div className="flex items-center gap-3">
+                    <div key={acc.id} className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                      <div className="flex items-center gap-3 min-w-0">
                         <div className={cn(
                           'w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold',
                           acc.status === 'connected' ? 'bg-emerald-500/10 text-emerald-600' : 'bg-muted text-muted-foreground',
                         )}>
                           {acc.name.slice(0, 1)}
                         </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm font-medium">{acc.name}</span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-medium break-all">{acc.name}</span>
                             {acc.isDefault && <Badge variant="outline" className="text-[9px] px-1 py-0">默认</Badge>}
                           </div>
-                          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                          <div className="flex items-center gap-2 text-[11px] text-muted-foreground flex-wrap">
                             <accStatus.icon className={cn('w-3 h-3', accStatus.color)} />
                             <span>{accStatus.label}</span>
                             {acc.lastActive && <span>· 活跃于 {acc.lastActive}</span>}
                           </div>
                         </div>
                       </div>
-                      <div className="flex gap-1">
-                        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => handleEditAccount(acc.id)}>
+                      <div className="flex gap-1 shrink-0">
+                        <Button variant="ghost" size="icon" className="h-7 w-7" disabled={mutationBlocked} onClick={() => handleEditAccount(acc.id)}>
                           <Pencil className="w-3 h-3" />
                         </Button>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => handleDeleteAccount(acc.id)}>
-                          <Trash2 className="w-3 h-3" />
-                        </Button>
+                        <HighRiskActionButton
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 text-destructive text-[11px] px-2"
+                          idleLabel="删除"
+                          confirmLabel="确认删除"
+                          busyLabel="删除中…"
+                          riskLabel="账户删除"
+                          riskText={`再次点击将删除账户「${acc.name}」。`}
+                          tone="danger"
+                          icon={<Trash2 className="w-3 h-3" />}
+                          disabled={mutationBlocked}
+                          onConfirm={() => handleDeleteAccount(acc.id)}
+                        />
                       </div>
                     </div>
                   )
@@ -836,16 +674,16 @@ function ChannelEditPanel({
               {availableAgents.map((agent) => {
                 const bound = (draft.boundAgents ?? []).includes(agent)
                 return (
-                  <div key={agent} className="flex items-center justify-between p-3 rounded-lg border">
-                    <div className="flex items-center gap-3">
+                  <div key={agent} className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                    <div className="flex items-center gap-3 min-w-0">
                       <div className={cn(
                         'w-8 h-8 rounded-lg flex items-center justify-center',
                         bound ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground',
                       )}>
                         <Bot className="w-4 h-4" />
                       </div>
-                      <div>
-                        <p className="text-sm font-medium">{agent}</p>
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium break-all">{agent}</p>
                         <p className="text-[11px] text-muted-foreground">{agent === '龙虾主管' ? '默认处理所有频道消息' : `可通过 @${agent} 指定`}</p>
                       </div>
                     </div>
@@ -882,7 +720,18 @@ function ChannelEditPanel({
               <p className="text-[11px] text-muted-foreground">未通过 @ 指定代理时，由默认 Agent 处理</p>
             </div>
 
-            <Button size="sm" className="w-full" onClick={() => toast('代理绑定草稿已更新，点击“保存配置”即可生效', 'success')}>
+            <Button
+              size="sm"
+              className="w-full"
+              disabled={mutationBlocked}
+              onClick={() => {
+                if (mutationBlocked) {
+                  toast(mutationBlockedText, 'error')
+                  return
+                }
+                toast('代理绑定草稿已更新，点击“保存配置”即可生效', 'success')
+              }}
+            >
               <Save className="w-3.5 h-3.5 mr-1.5" /> 暂存代理绑定
             </Button>
           </TabsContent>
@@ -898,8 +747,8 @@ function ChannelEditPanel({
                 { label: '回复超时', desc: '超时后发送等待提示（秒）', defaultValue: '30' },
                 { label: '错误自动重试', desc: 'API 调用失败时自动重试次数', defaultValue: '2' },
               ].map((item) => (
-                <div key={item.label} className="flex items-center justify-between p-3 rounded-lg border">
-                  <div>
+                <div key={item.label} className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-lg border">
+                  <div className="min-w-0">
                     <p className="text-sm font-medium">{item.label}</p>
                     <p className="text-[11px] text-muted-foreground">{item.desc}</p>
                   </div>
@@ -910,30 +759,45 @@ function ChannelEditPanel({
 
             <div className="pt-2 border-t">
               <p className="text-sm font-semibold text-destructive mb-3">危险操作</p>
-              <div className="flex gap-2">
+              <div className="flex gap-2 flex-col sm:flex-row">
                 <Button
                   variant="outline"
                   size="sm"
                   className="text-destructive text-xs"
+                  disabled={mutationBlocked}
                   onClick={() => {
+                    if (mutationBlocked) {
+                      toast(mutationBlockedText, 'error')
+                      return
+                    }
                     setDraft((prev) => ({ ...prev, enabled: false, status: 'disconnected' }))
                     toast('频道已断开', 'success')
                   }}
                 >
                   <PowerOff className="w-3 h-3 mr-1.5" /> 断开连接
                 </Button>
-                <Button
+                <HighRiskActionButton
                   variant="outline"
                   size="sm"
                   className="text-destructive text-xs"
-                  onClick={() => {
-                    if (!window.confirm(`确认删除频道「${draft.name}」吗？`)) return
+                  idleLabel="删除频道"
+                  confirmLabel="确认删除"
+                  busyLabel="删除中…"
+                  riskLabel="草稿删除"
+                  riskMeta="会从当前面板配置中移除"
+                  riskText={`再次点击将删除频道草稿「${draft.name}」，模板频道也会从当前面板草稿中移除。`}
+                  tone="danger"
+                  icon={<Trash2 className="w-3 h-3" />}
+                  disabled={mutationBlocked}
+                  onConfirm={() => {
+                    if (mutationBlocked) {
+                      toast(mutationBlockedText, 'error')
+                      return
+                    }
                     onDelete(draft)
                     onClose()
                   }}
-                >
-                  <Trash2 className="w-3 h-3 mr-1.5" /> 删除频道
-                </Button>
+                />
               </div>
             </div>
           </TabsContent>
@@ -944,12 +808,17 @@ function ChannelEditPanel({
 }
 
 export default function Channels() {
+  const readOnly = usePanelPolicyStore((s) => s.readOnly)
+  const allowMutations = usePanelPolicyStore((s) => s.allowMutations)
   const [editing, setEditing] = useState<ChannelConfig | null>(null)
   const [customChannels, setCustomChannels] = useState<ChannelConfig[]>([])
   const [channelOverrides, setChannelOverrides] = useState<Record<string, ChannelConfig>>({})
   const [hiddenTypes, setHiddenTypes] = useState<string[]>([])
-  const [draftHydrated, setDraftHydrated] = useState(false)
+  const [lastDraftChangeSummary, setLastDraftChangeSummary] = useState<string | null>(null)
+  const [pushLoading, setPushLoading] = useState(false)
   const { channels: gatewayChannels, channelOrder, channelLabels, refresh } = useGatewayStore()
+  const mutationsBlocked = readOnly || !allowMutations
+  const mutationBlockedText = readOnly ? '当前面板处于只读模式' : '当前已禁用变更操作'
 
   useEffect(() => {
     void refresh()
@@ -971,33 +840,44 @@ export default function Channels() {
     return [...base, ...customChannels.map((channel) => cloneChannel(channel))]
   }, [baseChannels, channelOverrides, customChannels, hiddenTypes])
 
+  const actualChannels = useMemo(
+    () => channelsList.filter((channel) => channel.template !== true),
+    [channelsList],
+  )
+  const templateChannels = useMemo(
+    () => channelsList.filter((channel) => channel.template === true),
+    [channelsList],
+  )
+
+  const draftPayload = useMemo(() => ({
+    customChannels,
+    channelOverrides,
+    hiddenTypes,
+  }), [channelOverrides, customChannels, hiddenTypes])
   const hasLocalDraft = customChannels.length > 0 || Object.keys(channelOverrides).length > 0 || hiddenTypes.length > 0
 
-  useEffect(() => {
-    if (draftHydrated) return
-    const stored = loadLocalDraft<{
-      customChannels?: ChannelConfig[]
-      channelOverrides?: Record<string, ChannelConfig>
-      hiddenTypes?: string[]
-    }>(CHANNELS_DRAFT_KEY)
-    if (stored) {
-      setCustomChannels(stored.customChannels ?? [])
-      setChannelOverrides(stored.channelOverrides ?? {})
-      setHiddenTypes(stored.hiddenTypes ?? [])
-    }
-    setDraftHydrated(true)
-  }, [draftHydrated])
+  const handleHydrateDraft = useCallback((stored: {
+    customChannels?: ChannelConfig[]
+    channelOverrides?: Record<string, ChannelConfig>
+    hiddenTypes?: string[]
+  }) => {
+    setCustomChannels(stored.customChannels ?? [])
+    setChannelOverrides(stored.channelOverrides ?? {})
+    setHiddenTypes(stored.hiddenTypes ?? [])
+  }, [])
 
-  useEffect(() => {
-    if (!draftHydrated) return
-    if (hasLocalDraft) {
-      saveLocalDraft(CHANNELS_DRAFT_KEY, { customChannels, channelOverrides, hiddenTypes })
-    } else {
-      clearLocalDraft(CHANNELS_DRAFT_KEY)
-    }
-  }, [draftHydrated, hasLocalDraft, customChannels, channelOverrides, hiddenTypes])
+  const { draftHydrated } = useLocalDraftPersistence({
+    storageKey: CHANNELS_DRAFT_KEY,
+    value: draftPayload,
+    hasDraft: hasLocalDraft,
+    onHydrate: handleHydrateDraft,
+  })
 
-  const saveChannel = (channel: ChannelConfig) => {
+  const saveChannel = (channel: ChannelConfig, summary: string) => {
+    if (mutationsBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     if (channel.custom) {
       setCustomChannels((prev) => {
         const exists = prev.some((item) => item.id === channel.id)
@@ -1008,10 +888,15 @@ export default function Channels() {
       setChannelOverrides((prev) => ({ ...prev, [channel.type]: cloneChannel(channel) }))
       setHiddenTypes((prev) => prev.filter((item) => item !== channel.type))
     }
-    toast(`已保存 ${channel.name} 配置`, 'success')
+    setLastDraftChangeSummary(summary)
+    toast(`已保存 ${channel.name} 草稿：${summary}`, 'success')
   }
 
   const deleteChannel = (channel: ChannelConfig) => {
+    if (mutationsBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
     if (channel.custom) {
       setCustomChannels((prev) => prev.filter((item) => item.id !== channel.id))
     } else {
@@ -1022,47 +907,96 @@ export default function Channels() {
         return next
       })
     }
+    setLastDraftChangeSummary(`删除频道草稿：${channel.name}`)
     toast(`已删除 ${channel.name}`, 'success')
   }
 
-  const enabledCount = channelsList.filter((c) => c.enabled).length
-  const connectedCount = channelsList.filter((c) => c.status === 'connected').length
-  const totalMessages = channelsList.reduce((s, c) => s + c.messageCount24h, 0)
+  const enabledCount = actualChannels.filter((c) => c.enabled).length
+  const connectedCount = actualChannels.filter((c) => c.status === 'connected').length
+  const templateCount = templateChannels.length
 
   const handleExportDraft = () => {
-    downloadJsonFile(`openclaw-channels-draft-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, {
+    exportDraftWithFeedback('openclaw-channels-draft', {
       exportedAt: new Date().toISOString(),
       customChannels,
       channelOverrides,
       hiddenTypes,
-    })
-    toast('频道草稿已导出', 'success')
+    }, '频道草稿已导出')
   }
 
   const handleImportDraft = async () => {
-    try {
-      const payload = await pickJsonFile() as {
-        customChannels?: ChannelConfig[]
-        channelOverrides?: Record<string, ChannelConfig>
-        hiddenTypes?: string[]
-      }
-      setCustomChannels(payload.customChannels ?? [])
-      setChannelOverrides(payload.channelOverrides ?? {})
-      setHiddenTypes(payload.hiddenTypes ?? [])
-      toast('频道草稿已导入', 'success')
-    } catch (e) {
-      toast(e instanceof Error ? e.message : '导入失败', 'error')
-    }
+    await importDraftWithFeedback<{
+      customChannels?: ChannelConfig[]
+      channelOverrides?: Record<string, ChannelConfig>
+      hiddenTypes?: string[]
+    }>({
+      blocked: mutationsBlocked,
+      blockedMessage: mutationBlockedText,
+      apply: (payload) => {
+        setCustomChannels(payload.customChannels ?? [])
+        setChannelOverrides(payload.channelOverrides ?? {})
+        setHiddenTypes(payload.hiddenTypes ?? [])
+      },
+      onImported: () => {
+        setLastDraftChangeSummary('已导入频道草稿文件')
+      },
+      successMessage: '频道草稿已导入',
+    })
   }
 
   const handleResetDraft = () => {
-    if (!window.confirm('确认丢弃本地频道草稿并恢复为 Gateway 数据吗？')) return
-    setCustomChannels([])
-    setChannelOverrides({})
-    setHiddenTypes([])
-    clearLocalDraft(CHANNELS_DRAFT_KEY)
-    toast('已恢复为 Gateway 数据', 'success')
+    resetDraftWithFeedback({
+      blocked: mutationsBlocked,
+      blockedMessage: mutationBlockedText,
+      storageKey: CHANNELS_DRAFT_KEY,
+      reset: () => {
+        setCustomChannels([])
+        setChannelOverrides({})
+        setHiddenTypes([])
+      },
+      onReset: () => {
+        setLastDraftChangeSummary(null)
+      },
+    })
   }
+
+  const handlePushToGateway = useCallback(async () => {
+    if (mutationsBlocked) {
+      toast(mutationBlockedText, 'error')
+      return
+    }
+    setPushLoading(true)
+    try {
+      const cRes = (await api.config()) as { ok?: boolean; data?: { raw?: string; parsed?: unknown }; error?: string }
+      if (!cRes.ok) throw new Error(cRes.error || '拉取配置失败')
+      const root = configPayloadToMergeRoot(cRes.data ?? {})
+      const configCh = root.channels as Record<string, unknown> | undefined
+      const errors = validateChannelsForGatewayPush(actualChannels, configCh)
+      if (errors.length > 0) {
+        toast(errors.join('；'), 'error')
+        return
+      }
+      const { root: merged, skippedCustom } = mergeChannelsIntoConfigRoot(root, actualChannels, hiddenTypes)
+      const raw = stringifyConfigRoot(merged)
+      const setRes = (await api.configSet(raw)) as { ok?: boolean; error?: string }
+      if (!setRes.ok) throw new Error(setRes.error || 'config.set 失败')
+      setCustomChannels([])
+      setChannelOverrides({})
+      setHiddenTypes([])
+      setLastDraftChangeSummary('频道配置已提交到 Gateway')
+      await refresh()
+      toast(
+        skippedCustom.length > 0
+          ? `已写入 Gateway；已跳过自定义频道：${skippedCustom.join('、')}`
+          : '已写入 Gateway 并刷新频道状态',
+        'success',
+      )
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '提交失败', 'error')
+    } finally {
+      setPushLoading(false)
+    }
+  }, [actualChannels, hiddenTypes, mutationsBlocked, mutationBlockedText, refresh])
 
   return (
     <div className="space-y-6">
@@ -1071,36 +1005,65 @@ export default function Channels() {
           <h1 className="text-2xl font-bold">频道管理</h1>
           <p className="text-sm text-muted-foreground mt-1">配置和管理各平台 Bot 频道，让 AI 代理在多个平台响应消息</p>
         </div>
-        <Button size="sm" onClick={() => setEditing(createCustomChannel())}>
+        <Button size="sm" disabled={mutationsBlocked} onClick={() => setEditing(createCustomChannel())}>
           <Plus className="w-4 h-4 mr-2" /> 添加自定义频道
         </Button>
       </div>
 
-      <Card className={cn(
-        'border-dashed',
-        hasLocalDraft ? 'border-amber-500/40 bg-amber-500/5' : 'border-border/60',
-      )}>
-        <CardContent className="p-4 flex items-center justify-between gap-3 flex-wrap">
-          <div className="text-sm">
-            <p className="font-medium">频道配置当前为本地草稿模式</p>
-            <p className="text-muted-foreground text-xs mt-1">
-              为避免覆盖频道密钥与 Bot Token，当前编辑结果仅保存在面板本地。
-              {hasLocalDraft ? ' 当前存在未同步到网关的本地变更。' : ' 当前显示的是网关数据或已恢复状态。'}
-            </p>
-          </div>
-          <div className="flex gap-2 flex-wrap">
-            <Button variant="outline" size="sm" onClick={() => void handleImportDraft()}>
-              <Upload className="w-4 h-4 mr-2" /> 导入草稿
-            </Button>
-            <Button variant="outline" size="sm" onClick={handleExportDraft}>
-              <Download className="w-4 h-4 mr-2" /> 导出草稿
-            </Button>
-            <Button variant="outline" size="sm" disabled={!hasLocalDraft} onClick={handleResetDraft}>
-              <RotateCcw className="w-4 h-4 mr-2" /> 恢复网关数据
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+      <PanelAuditStrip
+        scope="config"
+        label="提交频道时的 config.set 与面板侧配置审计摘要一致；关闭后仍可在协作页事件流中查看后续推送。"
+      />
+
+      <DraftWorkspaceBanner
+        title="频道页状态"
+        badges={[
+          { label: '远端状态读取', tone: 'runtime' },
+          { label: '本地草稿', tone: 'draft' },
+          { label: '可提交 Gateway', tone: 'mixed' },
+        ]}
+        description={
+          <>
+            编辑先落在本地草稿；使用下方「提交到 Gateway」将合并写入 OpenClaw 的 <code className="text-[11px]">channels.*</code>（字段名由 snake_case 转为 camelCase，如 bot_token→botToken）。含 **** 的脱敏占位不会覆盖远端已有密钥。
+            侧栏「测试 / 重连」会请求 <code className="text-[11px]">channels.status</code> 并按当前频道类型解析远端状态；无 operator 权限时可能仅为快照数据。
+            {hasLocalDraft ? ' 当前存在未提交的本地变更。' : ' 当前列表与网关快照一致（或已恢复）。'}
+          </>
+        }
+        hasLocalDraft={hasLocalDraft}
+        currentLimit={mutationsBlocked ? mutationBlockedText : null}
+        lastChange={lastDraftChangeSummary}
+        importDisabled={mutationsBlocked}
+        onImport={() => void handleImportDraft()}
+        onExport={handleExportDraft}
+        onReset={handleResetDraft}
+        resetRiskMeta="本地修改会被放弃"
+        resetRiskText="再次点击将丢弃当前频道本地草稿，并恢复为 Gateway 返回的数据。"
+      />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <HighRiskActionButton
+          variant="default"
+          size="sm"
+          idleLabel="提交到 Gateway"
+          confirmLabel="确认写入"
+          busyLabel="写入中…"
+          riskLabel="配置写回"
+          riskMeta="合并 channels"
+          riskText={[
+            '将把当前真实频道（非模板、非自定义）合并进 Gateway 配置（config.set）。',
+            hiddenTypes.length > 0 ? `将对隐藏类型写入 enabled/configured=false：${hiddenTypes.join('、')}` : '当前无隐藏类型。',
+            '自定义频道（custom-*）不会写入，仅在成功提示中列出跳过项。',
+            '若网关校验不通过，请对照官方文档核对 channels 结构。',
+          ].join('\n')}
+          disabled={mutationsBlocked}
+          loading={pushLoading}
+          icon={<CloudUpload className="w-4 h-4" />}
+          onConfirm={() => void handlePushToGateway()}
+        />
+        <span className="text-[11px] text-muted-foreground">
+          Agent 绑定等项仅在配置里已存在对应键时才会一并写入。
+        </span>
+      </div>
 
       {/* Summary */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
@@ -1110,8 +1073,8 @@ export default function Channels() {
               <Radio className="w-5 h-5 text-primary" />
             </div>
             <div>
-              <p className="text-2xl font-bold">{channelsList.length}</p>
-              <p className="text-xs text-muted-foreground">频道总数</p>
+              <p className="text-2xl font-bold">{actualChannels.length}</p>
+              <p className="text-xs text-muted-foreground">真实频道</p>
             </div>
           </CardContent>
         </Card>
@@ -1143,8 +1106,8 @@ export default function Channels() {
               <MessageSquare className="w-5 h-5 text-violet-500" />
             </div>
             <div>
-              <p className="text-2xl font-bold">{totalMessages}</p>
-              <p className="text-xs text-muted-foreground">24h 消息量</p>
+              <p className="text-2xl font-bold">{templateCount}</p>
+              <p className="text-xs text-muted-foreground">接入模板</p>
             </div>
           </CardContent>
         </Card>
@@ -1152,16 +1115,23 @@ export default function Channels() {
 
       {/* Channel grid */}
       <div>
-        <h2 className="text-sm font-semibold mb-3 text-muted-foreground">已启用的频道</h2>
+        <h2 className="text-sm font-semibold mb-3 text-muted-foreground">已发现的频道</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 mb-6">
-          {channelsList.filter((c) => c.enabled).map((ch) => (
+          {actualChannels.filter((c) => c.enabled).map((ch) => (
             <ChannelCard key={ch.id} channel={ch} onEdit={setEditing} />
           ))}
         </div>
 
-        <h2 className="text-sm font-semibold mb-3 text-muted-foreground">可接入的频道</h2>
+        <h2 className="text-sm font-semibold mb-3 text-muted-foreground">未启用但已存在的频道</h2>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 mb-6">
+          {actualChannels.filter((c) => !c.enabled).map((ch) => (
+            <ChannelCard key={ch.id} channel={ch} onEdit={setEditing} />
+          ))}
+        </div>
+
+        <h2 className="text-sm font-semibold mb-3 text-muted-foreground">频道接入模板</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {channelsList.filter((c) => !c.enabled).map((ch) => (
+          {templateChannels.map((ch) => (
             <ChannelCard key={ch.id} channel={ch} onEdit={setEditing} />
           ))}
         </div>
@@ -1176,6 +1146,8 @@ export default function Channels() {
             onClose={() => setEditing(null)}
             onSave={saveChannel}
             onDelete={deleteChannel}
+            mutationBlocked={mutationsBlocked}
+            mutationBlockedText={mutationBlockedText}
           />
         </>
       )}

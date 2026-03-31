@@ -1,7 +1,8 @@
 /**
  * 连接本仓库 Node 服务提供的 `/ws`（与 server/index.ts 中 WebSocketServer 一致）。
  *
- * 消息：`type` 字段区分（如 init、connection-state、system-resources、gateway-event）。
+ * 消息：`type` 字段区分（如 init、connection-state、system-resources、gateway-event、panel-event）。
+ * `panel-event` 含 `event` 子字段：`panel.audit`（用量/人设等审计）、`intervention.updated`（人工介入记录变更后刷新）。
  * 页面初始化后 useGatewayStore.init() 会注册监听器；断线约 3s 自动重连。
  */
 type MessageHandler = (msg: any) => void

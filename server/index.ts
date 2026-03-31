@@ -8,15 +8,19 @@
  *
  * 环境变量：OPENCLAW_GATEWAY_URL、OPENCLAW_TOKEN、SERVER_PORT（详见 .env.example）
  * 开发时由 Vite 将 /api、/ws 代理到本服务（vite.config.ts）
+ * 生产时若检测到 dist/，本服务也可直接托管前端静态资源。
  */
 import 'dotenv/config'
 import express from 'express'
 import cors from 'cors'
 import http from 'http'
+import * as fs from 'fs'
+import * as path from 'path'
+import { fileURLToPath } from 'url'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { GatewayClient } from './gateway-client'
 import { createRouter } from './routes'
-import { getSystemResources } from './system-monitor'
+import { attachGatewayTarget, extractNodeCount, getSystemResources } from './system-monitor'
 import { readPanelGatewayUrl } from './panel-settings'
 import { normalizeGatewayWsUrl } from './gateway-url'
 
@@ -36,6 +40,11 @@ function resolveInitialGatewayUrl(): string {
 const GATEWAY_URL = resolveInitialGatewayUrl()
 const GATEWAY_TOKEN = process.env.OPENCLAW_TOKEN || ''
 const PORT = parseInt(process.env.SERVER_PORT || '18791', 10)
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const DIST_DIR = path.resolve(__dirname, '../dist')
+const DIST_INDEX = path.join(DIST_DIR, 'index.html')
+const HAS_DIST = fs.existsSync(DIST_INDEX)
 
 const gateway = new GatewayClient({
   url: GATEWAY_URL,
@@ -77,11 +86,30 @@ gateway.on('error', (err: Error) => {
   }
 })
 
-// ── Express：仅挂载 API，不托管 Vite 构建产物（生产需 Nginx 等分流静态与 /api） ──
+// ── Express：始终挂载 API；若检测到 dist/ 则顺带托管前端产物，便于单容器部署 ──
 const app = express()
 app.use(cors())
 app.use(express.json())
-app.use('/api', createRouter(gateway, { resolveInitialGatewayUrl }))
+app.use('/api', createRouter(gateway, {
+  resolveInitialGatewayUrl,
+  emitRealtimeEvent: (event) => {
+    broadcast({
+      type: 'panel-event',
+      ...event,
+      timestamp: Date.now(),
+    })
+  },
+}))
+
+if (HAS_DIST) {
+  app.use(express.static(DIST_DIR))
+  app.get(/^\/(?!api(?:\/|$)).*/, (req, res, next) => {
+    if (req.path === '/ws') {
+      return next()
+    }
+    res.sendFile(DIST_INDEX)
+  })
+}
 
 const server = http.createServer(app)
 
@@ -147,8 +175,23 @@ gateway.on('pairing-needed', () => {
   broadcast({ type: 'pairing-needed' })
 })
 
-setInterval(() => {
-  broadcast({ type: 'system-resources', data: getSystemResources(), timestamp: Date.now() })
+setInterval(async () => {
+  const base = getSystemResources()
+  const presence = gateway.snapshot?.presence ?? gateway.healthCache?.presence ?? []
+  let nodeCountOverride: number | null = null
+  if (gateway.featureMethods.includes('node.list')) {
+    try {
+      const nodes = await gateway.request('node.list', {})
+      nodeCountOverride = extractNodeCount(nodes)
+    } catch {
+      nodeCountOverride = null
+    }
+  }
+  broadcast({
+    type: 'system-resources',
+    data: attachGatewayTarget(base, presence, gateway.featureMethods, nodeCountOverride),
+    timestamp: Date.now(),
+  })
 }, 3000)
 
 // ── 启动 ──
@@ -158,5 +201,10 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n[server] OpenClaw 控制面板后端已启动`)
   console.log(`[server] HTTP: http://localhost:${PORT}/api`)
   console.log(`[server] WS:   ws://localhost:${PORT}/ws`)
+  if (HAS_DIST) {
+    console.log(`[server] UI:   http://localhost:${PORT}/`)
+  } else {
+    console.log('[server] UI:   未检测到 dist/，当前仅提供 /api 与 /ws')
+  }
   console.log(`[server] Gateway: ${GATEWAY_URL}\n`)
 })

@@ -1,5 +1,7 @@
 type ToastType = 'success' | 'error' | 'info'
 
+import { useNotificationStore } from '@/stores/notifications'
+
 let container: HTMLDivElement | null = null
 
 function ensureContainer() {
@@ -19,6 +21,11 @@ const colors: Record<ToastType, string> = {
 }
 
 export function toast(message: string, type: ToastType = 'info', durationMs = 3000) {
+  const prefs = useNotificationStore.getState()
+  if (!prefs.enabled) return
+  if (type === 'success' && !prefs.toastSuccess) return
+  if (type === 'error' && !prefs.toastError) return
+  if (type === 'info' && !prefs.toastInfo) return
   const c = ensureContainer()
   const el = document.createElement('div')
   el.textContent = message

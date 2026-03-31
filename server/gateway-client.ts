@@ -62,6 +62,7 @@ export class GatewayClient extends EventEmitter {
 
   snapshot: any = null
   healthCache: any = null
+  featureMethods: string[] = []
   pairingStatus: 'none' | 'pending' | 'approved' | 'failed' = 'none'
 
   constructor(opts: GatewayClientOptions) {
@@ -289,6 +290,9 @@ export class GatewayClient extends EventEmitter {
 
   private onConnectSuccess(result: any) {
     this._connected = true
+    this.featureMethods = Array.isArray(result.features?.methods)
+      ? result.features.methods.filter((item: unknown): item is string => typeof item === 'string')
+      : []
 
     if (result.snapshot) {
       this.snapshot = result.snapshot
@@ -298,7 +302,7 @@ export class GatewayClient extends EventEmitter {
     const limited = !this.useDeviceAuth && this.pairingStatus === 'pending'
     this.emit('connected', {
       version: result.server?.version,
-      methods: result.features?.methods?.length,
+      methods: this.featureMethods.length,
       snapshot: result.snapshot,
       limited,
     })

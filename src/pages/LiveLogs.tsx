@@ -166,12 +166,12 @@ export default function LiveLogs() {
             Gateway 日志尾（{meta.file ? meta.file.replace(/^.*[/\\]/, '') : '—'}）
           </p>
         </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => setPaused(!paused)}>
+        <div className="flex gap-2 flex-wrap w-full sm:w-auto">
+          <Button variant="outline" size="sm" className="flex-1 sm:flex-none" onClick={() => setPaused(!paused)}>
             {paused ? <Play className="w-4 h-4 mr-2" /> : <Pause className="w-4 h-4 mr-2" />}
             {paused ? '继续' : '暂停'}
           </Button>
-          <Button variant="outline" size="sm" onClick={handleExport} disabled={filtered.length === 0}>
+          <Button variant="outline" size="sm" className="flex-1 sm:flex-none" onClick={handleExport} disabled={filtered.length === 0}>
             <Download className="w-4 h-4 mr-2" /> 导出
           </Button>
         </div>
@@ -179,7 +179,7 @@ export default function LiveLogs() {
 
       {/* Filters */}
       <div className="flex items-center gap-3 flex-wrap shrink-0">
-        <div className="flex items-center gap-2 flex-1 max-w-sm bg-card border rounded-md px-3 py-1.5">
+        <div className="flex items-center gap-2 flex-1 min-w-[220px] max-w-sm bg-card border rounded-md px-3 py-1.5">
           <Search className="w-4 h-4 text-muted-foreground" />
           <input
             type="text"
@@ -191,7 +191,7 @@ export default function LiveLogs() {
         </div>
 
         <select
-          className="h-9 px-3 rounded-md border bg-card text-sm outline-none min-w-[140px]"
+          className="h-9 px-3 rounded-md border bg-card text-sm outline-none min-w-[140px] w-full sm:w-auto"
           value={subsystemFilter}
           onChange={(e) => setSubsystemFilter(e.target.value)}
         >
@@ -256,24 +256,26 @@ export default function LiveLogs() {
                   <div
                     key={log.id}
                     className={cn(
-                      'flex items-start gap-3 px-4 py-2 hover:bg-muted/50 border-b border-border/50 transition-colors',
+                      'flex flex-col sm:flex-row items-start gap-2 sm:gap-3 px-4 py-2 hover:bg-muted/50 border-b border-border/50 transition-colors',
                       log.level === 'ERROR' && 'bg-rose-500/5',
                     )}
                   >
-                    <span className="text-muted-foreground w-32 shrink-0 pt-0.5">{log.timestamp}</span>
-                    <Badge className={cn('text-[10px] w-14 justify-center shrink-0', lc.bg, lc.color)}>
-                      {log.level}
-                    </Badge>
-                    <Badge
-                      variant="outline"
-                      className="text-[10px] shrink-0 max-w-[180px] justify-center truncate"
-                      title={log.subsystem}
-                    >
-                      {log.subsystem}
-                    </Badge>
+                    <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
+                      <span className="text-muted-foreground shrink-0 pt-0.5 break-all sm:w-32">{log.timestamp}</span>
+                      <Badge className={cn('text-[10px] min-w-14 justify-center shrink-0', lc.bg, lc.color)}>
+                        {log.level}
+                      </Badge>
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] shrink-0 max-w-full sm:max-w-[180px] justify-center truncate"
+                        title={log.subsystem}
+                      >
+                        {log.subsystem}
+                      </Badge>
+                    </div>
                     <span
                       className={cn(
-                        'flex-1 break-all',
+                        'flex-1 break-all w-full',
                         log.level === 'ERROR' && 'text-rose-500',
                         log.level === 'WARN' && 'text-amber-600 dark:text-amber-400',
                         (log.level === 'DEBUG' || log.level === 'TRACE') && 'text-muted-foreground',
